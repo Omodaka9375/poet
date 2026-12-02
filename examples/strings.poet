@@ -1,0 +1,4 @@
+greet: name >
+  "Hello " + name + "!";
+>;
+log(greet("World Again"));

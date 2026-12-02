@@ -1,0 +1,19 @@
+nums: (3, 1, 4, 1, 5);
+total: 0;
+for: n in nums >
+  total :: total + n;
+>;
+log(total);
+log(len(nums));
+count!: 0;
+bump: v >
+  v + 1;
+>;
+count :: bump(count);
+count :: bump(count);
+log(count);
+w: 0;
+while (w < 3) >
+  w :: w + 1;
+>;
+log(w);

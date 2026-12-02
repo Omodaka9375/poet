@@ -1,0 +1,6 @@
+const z: 2 * 3;
+pure add: a, b >
+  a + b;
+>;
+x: add(z, 10);
+log(x);

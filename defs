@@ -1,0 +1,134 @@
+[+]
+[-]
+[*]
+[/]
+
+[if]
+[then]       //if
+[do]         // behavior
+[?]         //question  it means it returns something
+[!]         //command embedded
+[and]
+[who] //identity function
+[when]
+[what]
+[am]
+[are]
+[is]
+[was]
+[were]
+[all]
+[every]
+[sometimes]
+[little]
+[a lot]
+[count]
+[counting]
+[counted]
+
+[no one]
+[never]
+[none]
+[not]
+
+[maybe]
+[when]
+[while]
+[for]
+[for-each]
+[as long]
+[as long as]
+[same]
+[them]
+[they]
+[these]
+[we]
+[but]
+[like]
+[just]
+[just like]
+[just as]
+[so]
+[think] //print
+[with]
+[without]
+[inside]   //storage unit
+[outside]
+
+[few] // 3
+[one ... ] // l number
+[less then]
+[more then]
+[couple]
+
+[cause]
+[because]
+
+[small] // number type reference - int_32, float
+[big]   // int_64, double
+
+##################
+//poem's syntax example
+
+[Who] [are] You?
+
+Roses [are] red,
+Sky [is] blue.
+I think of [them] [all],
+[when] I think of You.
+
+[so], [what] [do] I [do]?
+[cause] Roses [are] [few],
+[and] Sky [is] [one],
+[just like] You.
+
+###############
+Syntax tree
+##############
+Function:
+  arguments:          - [n, ... ]
+  {
+        branch[conditions(n)]:
+                    operation:
+                                      - mathematical: +, -, *,/, =
+                                      - logical: true/false, and, or, nor
+                                      - conditional: if/then, but, then
+                                      - assertive: is/are, so, must be, will be, want
+
+                    results:
+                                      - contradictive: logical error in function
+                                      - opposition: type error in function
+                                      - invalid: calculation error in function
+                                      - valid: all ok!
+                    type-deduction:
+                                      - operation based default (implicit types)
+                    print:
+                                      - result
+  }
+  operation:
+                                      - mathematical: +, -, *,/, =
+                                      - logical: true/false, and, or, nor
+                                      - conditional: if/then, but, then
+  results:
+                                      - contradictive: logical error in function
+                                      - opposition: type error in function
+                                      - invalid: calculation error in function
+                                      - valid: all ok!
+  type-deduction:
+                                      - operation based default (implicit types)
+  print:
+                                      - result
+end function
+#############
+
+#############
+//Execution call
+Who are you (5, 56)?
+
+You are number 61. // type and value
+#########
+
+red=x;
+blue=y;
+you = red + blue;
+print you;

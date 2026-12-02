@@ -1,0 +1,4 @@
+examples/*.exe
+examples/*.c
+*.o
+__pycache__/
