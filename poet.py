@@ -54,7 +54,9 @@ KEYWORDS = {
     'use': 'KW_USE', 'const': 'KW_CONST', 'pure': 'KW_PURE',
     'if': 'KW_IF', 'else': 'KW_ELSE', 'for': 'KW_FOR', 'in': 'KW_IN',
     'while': 'KW_WHILE', 'true': 'KW_TRUE', 'false': 'KW_FALSE',
-    'struct': 'KW_STRUCT',
+    'struct': 'KW_STRUCT', 'break': 'KW_BREAK', 'continue': 'KW_CONTINUE',
+    'elif': 'KW_ELIF', 'switch': 'KW_SWITCH', 'case': 'KW_CASE',
+    'pub': 'KW_PUB',
 }
 
 
@@ -207,6 +209,7 @@ class ListLit(Node):
 class Call(Node):
     func: str = ''
     args: list = field(default_factory=list)
+    func_expr: object = None   # set when the callee is not a plain function name
 
 
 @dataclass
@@ -231,6 +234,23 @@ class StructDecl(Node):
 class StructInit(Node):
     sname: str = ''
     values: list = field(default_factory=list)
+
+
+@dataclass
+class BreakStmt(Node):
+    pass
+
+
+@dataclass
+class ContinueStmt(Node):
+    pass
+
+
+@dataclass
+class SwitchStmt(Node):
+    subject: object = None
+    cases: list = field(default_factory=list)   # [(value, body), ...]
+    default: list = field(default_factory=list)
 
 
 @dataclass
@@ -283,6 +303,7 @@ class FuncDecl(Node):
 @dataclass
 class ImportStmt(Node):
     path: str = ''
+    alias: str = ''
 
 
 @dataclass
@@ -421,6 +442,11 @@ class Parser:
 
     def parse_top_level(self):
         tok = self.peek()
+        if tok.kind == 'KW_PUB':
+            self.next()
+            node = self.parse_top_level()
+            node.pub = True
+            return node
         if tok.kind == 'KW_USE':
             return self.parse_import()
         if tok.kind == 'KW_CONST':
@@ -439,16 +465,18 @@ class Parser:
         # a statement inside a body: only func/param forms with KW_CONST matter
         return self.parse_statement()
 
-    def parse_statement_in_function(self):
-        # a statement inside a body: only func/param forms with KW_CONST matter
-        return self.parse_statement()
-
     def parse_import(self):
         kw = self.expect('KW_USE')
         path_tok = self.expect('STRING', 'a quoted path')
+        alias = ''
+        if self.check('IDENT') and self.peek().text == 'as':
+            self.next()
+            at = self.expect('IDENT', 'a namespace name')
+            alias = at.text
         self.expect('SEMI')
         node = ImportStmt(kw.line, kw.col)
         node.path = path_tok.text
+        node.alias = alias
         return node
 
     def parse_const_decl(self):
@@ -539,11 +567,16 @@ class Parser:
         statements = []
         while True:
             tok = self.peek()
+            if tok.kind in ('KW_ELIF', 'KW_ELSE'):
+                return statements  # belongs to the enclosing if-chain
             if tok.kind == 'GT':
                 nxt = self.peek(1)
                 if nxt.kind == 'SEMI':
                     self.next()
                     self.next()
+                    return statements
+                if nxt.kind in ('KW_ELIF', 'KW_ELSE'):
+                    self.next()  # '>' closes the body; elif/else follows
                     return statements
                 if is_function_body:
                     ret = self.parse_return_stmt()
@@ -571,6 +604,16 @@ class Parser:
             return self.parse_for_stmt()
         if tok.kind == 'KW_WHILE':
             return self.parse_while_stmt()
+        if tok.kind == 'KW_BREAK':
+            self.next()
+            self.expect('SEMI')
+            return BreakStmt(tok.line, tok.col)
+        if tok.kind == 'KW_CONTINUE':
+            self.next()
+            self.expect('SEMI')
+            return ContinueStmt(tok.line, tok.col)
+        if tok.kind == 'KW_SWITCH':
+            return self.parse_switch_stmt()
         if tok.kind == 'GT':
             return self.parse_return_stmt()
         if tok.kind == 'IDENT':
@@ -584,8 +627,8 @@ class Parser:
     def parse_if_or_ternary(self):
         self.expect('KW_IF')
         has_comma, _ = self.probe_parens()  # probe while LPAREN is current
-        self.expect('LPAREN')
         if has_comma:
+            self.next()  # consume LPAREN
             self.i -= 2  # back to 'if' (we consumed KW_IF and LPAREN)
             node = self.parse_ternary()
             self.expect('SEMI')
@@ -595,6 +638,14 @@ class Parser:
         cond = self.parse_parenthesized_expr()
         self.expect('GT')
         then_block = self.parse_block()
+        # elif chain: desugars to nested IfStmt in else_block
+        if self.check('KW_ELIF'):
+            nested = self.parse_elif_tail(nested_line=cond.line)
+            node = IfStmt(cond.line, cond.col)
+            node.cond = cond
+            node.then_block = then_block
+            node.else_block = [nested]
+            return node
         else_block = []
         if self.check('KW_ELSE'):
             self.next()
@@ -604,6 +655,55 @@ class Parser:
         node.cond = cond
         node.then_block = then_block
         node.else_block = else_block
+        return node
+
+    def parse_elif_tail(self, nested_line=0):
+        """Parse 'elif (c) > ... >;' (KW_ELIF current); chain further elifs."""
+        self.expect('KW_ELIF')
+        has_comma, _ = self.probe_parens()
+        if has_comma:
+            self.next()
+            self.i -= 2
+            node = self.parse_ternary()
+            self.expect('SEMI')
+            st = ExprStmt(node.line, node.col)
+            st.expr = node
+            return st
+        cond = self.parse_parenthesized_expr()
+        self.expect('GT')
+        then_block = self.parse_block()
+        node = IfStmt(cond.line, cond.col)
+        node.cond = cond
+        node.then_block = then_block
+        node.else_block = []
+        if self.check('KW_ELIF'):
+            nested = self.parse_elif_tail(nested_line=cond.line)
+            node.else_block = [nested]
+        elif self.check('KW_ELSE'):
+            self.next()
+            self.expect('GT')
+            node.else_block = self.parse_block()
+        return node
+
+    def parse_switch_stmt(self):
+        kw = self.expect('KW_SWITCH')
+        subject = self.parse_parenthesized_expr()
+        self.expect('LBRACE')
+        cases = []
+        default = []
+        while not self.check('RBRACE'):
+            self.expect('KW_CASE')
+            value = self.parse_expression()
+            self.expect('COLON')
+            self.expect('GT')
+            body = self.parse_block()
+            cases.append((value, body))
+        self.expect('RBRACE')
+        self.expect('SEMI')
+        node = SwitchStmt(kw.line, kw.col)
+        node.subject = subject
+        node.cases = cases
+        node.default = default
         return node
 
     def parse_parenthesized_expr(self):
@@ -657,20 +757,34 @@ class Parser:
     def parse_return_stmt(self):
         gt = self.expect('GT')
         value = self.parse_expression()
-        self.expect('SEMI')
+        if self.check('SEMI'):
+            self.next()
+        elif self.check('GT') and self.peek(1).kind == 'SEMI':
+            pass  # '> value >;' - the block parser closes the block
+        else:
+            tok = self.peek()
+            raise PoetError(f"expected ';' after return value, got {describe(tok)}",
+                            self.file, tok.line, tok.col, 'parse')
         node = ReturnStmt(gt.line, gt.col)
         node.value = value
         return node
 
     def parse_expr_stmt(self):
-        expr = self.parse_expression()
-        self.expect('SEMI')
+        expr = self.parse_expression(stop_gt=True)
+        if self.check('SEMI'):
+            self.next()
+        elif self.check('GT') and self.peek(1).kind == 'SEMI':
+            pass  # 'expr >;' - implicit return inside a function body
+        else:
+            tok = self.peek()
+            raise PoetError(f"expected ';' after expression, got {describe(tok)}",
+                            self.file, tok.line, tok.col, 'parse')
         node = ExprStmt(expr.line, expr.col)
         node.expr = expr
         return node
 
-    def parse_expression(self):
-        return self.parse_assignment()
+    def parse_expression(self, stop_gt=False):
+        return self.parse_assignment(stop_gt=stop_gt)
 
     def parse_assignment(self, stop_gt=False):
         left = self.parse_comparison(stop_gt=stop_gt)
@@ -741,6 +855,22 @@ class Parser:
         node = self.parse_primary()
         while True:
             if self.check('LPAREN'):
+                if isinstance(node, Member) and isinstance(node.obj, Name):
+                    # namespace call: m.fn(x) -> func='m.fn'
+                    call_tok = self.next()
+                    args = []
+                    if not self.check('RPAREN'):
+                        args.append(self.parse_expression())
+                        while self.check('COMMA'):
+                            self.next()
+                            args.append(self.parse_expression())
+                    self.expect('RPAREN')
+                    call = Call(call_tok.line, call_tok.col)
+                    call.func = f'{node.obj.name}.{node.field}'
+                    call.func_expr = None
+                    call.args = args
+                    node = call
+                    continue
                 if not isinstance(node, Name):
                     raise PoetError('only a function name can be called', self.file, self.peek().line, self.peek().col, 'parse')
                 call_tok = self.next()
@@ -753,6 +883,7 @@ class Parser:
                 self.expect('RPAREN')
                 call = Call(call_tok.line, call_tok.col)
                 call.func = node.name
+                call.func_expr = node
                 call.args = args
                 node = call
                 continue
@@ -849,6 +980,7 @@ class Ty:
 
 
 INT = Ty('Int')
+RESULT = Ty('Result')
 FLOAT = Ty('Float')
 STRING = Ty('String')
 BOOL = Ty('Bool')
@@ -870,6 +1002,20 @@ def numeric_promote(a, b):
 
 
 def join_types(a, b):
+    if a is not None and a.kind == 'Result' and b is not None:
+        if b.kind == 'Result' or b.kind == 'Any':
+            return a
+        return None
+    if b is not None and b.kind == 'Result' and a is not None:
+        if a.kind == 'Result' or a.kind == 'Any':
+            return b
+        return None
+    if a is not None and a.kind == 'Func' and b is not None and b.kind == 'Func':
+        return a if a.element == b.element else Ty('Func', a.element or b.element)
+    if b is not None and b.kind == 'Func' and a is not None and a.kind == 'Any':
+        return b
+    if a is not None and a.kind == 'Func' and b is not None and b.kind == 'Any':
+        return a
     if a is None or b is None:
         return None
     if a.kind == 'Any':
@@ -939,7 +1085,21 @@ class FuncInfo:
     return_ty: object = None
 
 
-BUILTINS_PURE = {'len', 'range', 'str', 'find', 'slice'}
+C_KEYWORDS = {
+    'auto', 'break', 'case', 'char', 'const', 'continue', 'default', 'do',
+    'double', 'else', 'enum', 'extern', 'float', 'for', 'goto', 'if',
+    'inline', 'int', 'long', 'register', 'restrict', 'return', 'short',
+    'signed', 'sizeof', 'static', 'struct', 'switch', 'typedef', 'union',
+    'unsigned', 'void', 'volatile', 'while', '_Bool',
+}
+
+def c_name(name):
+    if name in C_KEYWORDS:
+        return 'poet_' + name
+    return name
+
+BUILTINS_PURE = {'len', 'range', 'str', 'find', 'slice',
+                 'ok', 'fail', 'unwrap', 'is_ok', 'err_of'}
 BUILTINS_MUTATORS = {'push', 'pop', 'insert', 'remove'}
 BUILTINS_ALL = {'log', 'len', 'range', 'str', 'find', 'slice'} | BUILTINS_MUTATORS
 
@@ -952,19 +1112,43 @@ class Analyzer:
         self.top_vars = {}        # name -> VarDecl (top level)
         self.functions = {}       # name -> FuncInfo
         self.structs = {}         # name -> StructDecl (field order list)
+        self._priv_names = set()
         self.const_values = {}
         self.top_reassigns = []
         self.current_fn = None
+        self.loop_depth = 0
 
     # -- imports --
     def resolve_imports(self, program, visited, import_stack):
         resolved = []
         for node in program:
             if isinstance(node, ImportStmt):
-                resolved.extend(self.import_module(node.path, visited, import_stack))
+                tree = self.import_module(node.path, visited, import_stack)
+                if node.alias:
+                    tree = self._namespace(tree, node.alias)
+                resolved.extend(tree)
             else:
                 resolved.append(node)
         return resolved
+
+    def _namespace(self, tree, alias):
+        """Rename pub-declared top-level decls to alias__name and drop
+        non-pub decls from the module's public surface (they keep their
+        names only if they do not clash; renamed decls point at them)."""
+        out = []
+        for node in tree:
+            if isinstance(node, (FuncDecl, ConstDecl, VarDecl, StructDecl)):
+                pub = getattr(node, 'pub', False)
+                if pub:
+                    node.name = f'{alias}__{node.name}'
+                else:
+                    # private: prefix to avoid clashes, marked unprefixed-in-body
+                    node.name = f'{alias}__{node.name}'
+                    node._priv = True
+                out.append(node)
+            else:
+                out.append(node)
+        return out
 
     def import_module(self, path, visited, import_stack):
         root = os.path.dirname(os.path.abspath(self.file))
@@ -1025,6 +1209,9 @@ class Analyzer:
                 self.functions[node.name] = FuncInfo(node.name, node.pure, node,
                                                      params=list(node.params),
                                                      param_types=[ANY] * len(node.params))
+                if getattr(node, '_priv', False) or '__' in node.name and \
+                        not getattr(node, 'pub', False):
+                    self._priv_names.add(node.name)
             elif isinstance(node, StructDecl):
                 if node.name in self.structs:
                     raise PoetError(f"struct '{node.name}' is already declared", node.line, node.col, 'semantic')
@@ -1128,6 +1315,53 @@ class Analyzer:
                 self._collect_calls_stmt(st, body_scope, sites)
 
         # list usage: a param that is indexed or for-in'd in the body is a list
+        def body_calls_param(fn, param_name):
+            """True when the body CALLS this param as a function."""
+            found = []
+
+            def walk(node):
+                if isinstance(node, Call) and isinstance(getattr(node, 'func_expr', None), Name) \
+                        and node.func_expr.name == param_name:
+                    found.append(True)
+                    return
+                if isinstance(node, Binary):
+                    walk(node.left); walk(node.right)
+                elif isinstance(node, Unary):
+                    walk(node.operand)
+                elif isinstance(node, Ternary):
+                    walk(node.cond); walk(node.then); walk(node.else_)
+                elif isinstance(node, ListLit):
+                    for it in node.items:
+                        walk(it)
+                elif isinstance(node, Call):
+                    for a in node.args:
+                        walk(a)
+                elif isinstance(node, ExprStmt):
+                    walk(node.expr)
+                elif isinstance(node, ReturnStmt):
+                    walk(node.value)
+                elif isinstance(node, VarDecl):
+                    if node.value is not None:
+                        walk(node.value)
+                elif isinstance(node, IfStmt):
+                    walk(node.cond)
+                    for st in node.then_block:
+                        walk(st)
+                    for st in node.else_block:
+                        walk(st)
+                elif isinstance(node, ForStmt):
+                    walk(node.iterable)
+                    for st in node.body:
+                        walk(st)
+                elif isinstance(node, WhileStmt):
+                    walk(node.cond)
+                    for st in node.body:
+                        walk(st)
+
+            for st in fn.node.body:
+                walk(st)
+            return bool(found)
+
         def body_uses_list(fn, param_name):
             found = []
 
@@ -1185,6 +1419,8 @@ class Analyzer:
                 if not types:
                     if body_uses_list(fn, fn.params[i].name):
                         fn.param_types[i] = Ty('List', ANY)
+                    elif body_calls_param(fn, fn.params[i].name):
+                        fn.param_types[i] = Ty('Func', None)
                     else:
                         fn.param_types[i] = ANY
                     continue
@@ -1194,7 +1430,22 @@ class Analyzer:
                 if merged is not None and merged.kind != 'List' and \
                         body_uses_list(fn, fn.params[i].name):
                     merged = Ty('List', merged)
+                if merged is None or merged.kind != 'Func':
+                    if body_calls_param(fn, fn.params[i].name):
+                        fn.param_types[i] = Ty('Func', None)
+                        continue
                 fn.param_types[i] = merged if merged is not None else ANY
+        # refine Func param element from the call-site arg names
+        for name, fn in self.functions.items():
+            arg_lists = sites.get(name, [])
+            for i in range(len(fn.params)):
+                if fn.param_types[i] is not None and fn.param_types[i].kind == 'Func':
+                    for al, call_node in zip(arg_lists, sites.get(name, [])):
+                        pass
+                    cands = [a for a in self._func_arg_names(name, i)
+                             if a in self.functions]
+                    if cands:
+                        fn.param_types[i] = Ty('Func', cands[0])
 
         for fn in self.functions.values():
             body_scope = Scope(top_scope)
@@ -1204,6 +1455,12 @@ class Analyzer:
 
         # re-type user calls now that every return type is known
         self._retype_calls_stmt_all(self.program, top_scope)
+        # propagate re-typed initializers to their variables
+        for node in self.program:
+            if isinstance(node, VarDecl) and node.value is not None:
+                vt = getattr(node.value, '_ty', None)
+                if vt is not None and vt.kind != 'Any':
+                    node._ty = vt
 
     def _retype_calls_stmt_all(self, statements, scope):
         for st in statements:
@@ -1304,6 +1561,13 @@ class Analyzer:
 
     # -- statements --
     def type_check_statement(self, node, scope):
+        prev_depth = getattr(self, 'loop_depth', 0)
+        try:
+            return self._type_check_statement_inner(node, scope)
+        finally:
+            self.loop_depth = prev_depth
+
+    def _type_check_statement_inner(self, node, scope):
         if isinstance(node, ImportStmt):
             return VOID
         if isinstance(node, ConstDecl):
@@ -1338,6 +1602,24 @@ class Analyzer:
             return t
         if isinstance(node, FuncDecl):
             return VOID
+        if isinstance(node, BreakStmt):
+            if self.loop_depth <= 0:
+                raise PoetError('break outside a loop', node.line, node.col, 'semantic')
+            return VOID
+        if isinstance(node, ContinueStmt):
+            if self.loop_depth <= 0:
+                raise PoetError('continue outside a loop', node.line, node.col, 'semantic')
+            return VOID
+        if isinstance(node, SwitchStmt):
+            st = self.type_check_expr(node.subject, scope)
+            for value, body in node.cases:
+                vt = self.type_check_expr(value, scope)
+                merged = join_types(st, vt)
+                if merged is None:
+                    raise PoetError(f"case value type {vt} does not match subject type {st}",
+                                    node.line, node.col, 'semantic')
+                self.type_check_block(body, scope.enter_block())
+            return VOID
         if isinstance(node, IfStmt):
             c = self.type_check_expr(node.cond, scope)
             if c.kind != 'Bool' and c.kind != 'Any':
@@ -1351,13 +1633,21 @@ class Analyzer:
             loop_ty = INT if it == 'Range' else it.element
             loop_scope = scope.enter_block()
             loop_scope.declare_var(node.var, loop_ty, node)
-            self.type_check_block(node.body, loop_scope)
+            self.loop_depth = getattr(self, 'loop_depth', 0) + 1
+            try:
+                self.type_check_block(node.body, loop_scope)
+            finally:
+                self.loop_depth -= 1
             return VOID
         if isinstance(node, WhileStmt):
             c = self.type_check_expr(node.cond, scope)
             if c.kind != 'Bool' and c.kind != 'Any':
                 raise PoetError(f'condition must be Bool (got {c})', node.line, node.col, 'semantic')
-            self.type_check_block(node.body, scope.enter_block())
+            self.loop_depth = getattr(self, 'loop_depth', 0) + 1
+            try:
+                self.type_check_block(node.body, scope.enter_block())
+            finally:
+                self.loop_depth -= 1
             return VOID
         if isinstance(node, ReturnStmt):
             return self.type_check_expr(node.value, scope)
@@ -1491,6 +1781,8 @@ class Analyzer:
             if node.name in self.consts:
                 cty = getattr(self.consts[node.name], '_cty', None)
                 return cty if cty is not None else ANY
+            if node.name in self.functions:
+                return Ty('Func', node.name)
             info = scope.lookup_var(node.name)
             if info is not None:
                 return info.ty
@@ -1718,6 +2010,46 @@ class Analyzer:
                     raise PoetError(f'len() expects a list or string (got {t})',
                                     node.line, node.col, 'semantic')
                 return INT
+            if node.func == 'ok':
+                if len(node.args) != 1:
+                    raise PoetError('ok() expects exactly 1 argument', node.line, node.col, 'semantic')
+                t = self.type_check_expr(node.args[0], scope)
+                if not (t.is_numeric() or t.kind in ('Any',)):
+                    raise PoetError(f'ok() expects a numeric value (got {t})',
+                                    node.line, node.col, 'semantic')
+                return RESULT
+            if node.func == 'fail':
+                if len(node.args) != 1:
+                    raise PoetError('fail() expects exactly 1 argument', node.line, node.col, 'semantic')
+                t = self.type_check_expr(node.args[0], scope)
+                if t.kind != 'String':
+                    raise PoetError(f'fail() expects a string message (got {t})',
+                                    node.line, node.col, 'semantic')
+                return RESULT
+            if node.func == 'unwrap':
+                if len(node.args) != 1:
+                    raise PoetError('unwrap() expects exactly 1 argument', node.line, node.col, 'semantic')
+                t = self.type_check_expr(node.args[0], scope)
+                if t.kind != 'Result' and t.kind != 'Any':
+                    raise PoetError(f'unwrap() expects a Result (got {t})',
+                                    node.line, node.col, 'semantic')
+                return INT
+            if node.func == 'is_ok':
+                if len(node.args) != 1:
+                    raise PoetError('is_ok() expects exactly 1 argument', node.line, node.col, 'semantic')
+                t = self.type_check_expr(node.args[0], scope)
+                if t.kind != 'Result' and t.kind != 'Any':
+                    raise PoetError(f'is_ok() expects a Result (got {t})',
+                                    node.line, node.col, 'semantic')
+                return BOOL
+            if node.func == 'err_of':
+                if len(node.args) != 1:
+                    raise PoetError('err_of() expects exactly 1 argument', node.line, node.col, 'semantic')
+                t = self.type_check_expr(node.args[0], scope)
+                if t.kind != 'Result' and t.kind != 'Any':
+                    raise PoetError(f'err_of() expects a Result (got {t})',
+                                    node.line, node.col, 'semantic')
+                return STRING
             if node.func == 'find':
                 if len(node.args) != 2:
                     raise PoetError('find() expects exactly 2 arguments', node.line, node.col, 'semantic')
@@ -1814,6 +2146,37 @@ class Analyzer:
                     raise PoetError(f'remove() index must be Int (got {it})',
                                     node.line, node.col, 'semantic')
                 return lt.element if lt.element is not None else ANY
+            # calling a Func-typed parameter or variable
+            info = scope.lookup_var(node.func)
+            if info is not None and info.ty is not None and info.ty.kind == 'Func':
+                target = info.ty.element
+                tfn = self.functions.get(target) if target else None
+                if tfn is None:
+                    raise PoetError(f'cannot call function parameter {node.func!r}: '
+                                    'no call-site function is known yet',
+                                    node.line, node.col, 'semantic')
+                if len(node.args) != len(tfn.params):
+                    raise PoetError(f'call through {node.func!r} expects '
+                                    f'{len(tfn.params)} argument(s), got {len(node.args)}',
+                                    node.line, node.col, 'semantic')
+                for i, arg in enumerate(node.args):
+                    self.type_check_expr(arg, scope)
+                return tfn.return_ty if tfn.return_ty is not None else ANY
+            if '.' in node.func:
+                mangled = node.func.replace('.', '__')
+                if mangled in self._priv_names:
+                    raise PoetError(f"'{node.func}' is not exported by its module",
+                                    node.line, node.col, 'semantic')
+                fn = self.functions.get(mangled)
+                if fn is None:
+                    raise PoetError(f"function '{node.func}' is not exported "
+                                    f'or undefined', node.line, node.col, 'semantic')
+                if len(node.args) != len(fn.params):
+                    raise PoetError(f"function '{node.func}' expects {len(fn.params)} argument(s), got {len(node.args)}",
+                                    node.line, node.col, 'semantic')
+                for arg in node.args:
+                    self.type_check_expr(arg, scope)
+                return fn.return_ty if fn.return_ty is not None else ANY
             fn = self.functions.get(node.func)
             if fn is None:
                 raise PoetError(f"function '{node.func}' is undefined", node.line, node.col, 'semantic')
@@ -1825,6 +2188,11 @@ class Analyzer:
                 t = self.type_check_expr(arg, scope)
                 arg_types.append(t)
                 p_ty = fn.param_types[i] if i < len(fn.param_types) else ANY
+                if p_ty is not None and p_ty.kind == 'Func':
+                    if t.kind != 'Func':
+                        raise PoetError(f'expected a function argument in call to '
+                                        f"'{node.func}' (got {t})", node.line, node.col, 'semantic')
+                    continue
                 if p_ty is not None and p_ty.kind == 'List':
                     if t.kind != 'List':
                         raise PoetError(f"argument type {t} does not match list parameter "
@@ -1837,6 +2205,54 @@ class Analyzer:
             node._arg_types = arg_types
             return fn.return_ty if fn.return_ty is not None else ANY
         raise PoetError(f'unhandled expression {type(node).__name__}', node.line, node.col, 'semantic')
+
+    def _func_arg_names(self, fname, arg_index):
+        """Collect function names passed as argument arg_index to fname."""
+        names = []
+
+        def walk(node):
+            if isinstance(node, Call) and node.func == fname and \
+                    arg_index < len(node.args):
+                a = node.args[arg_index]
+                if isinstance(a, Name) and a.name in self.functions:
+                    names.append(a.name)
+            if isinstance(node, Binary):
+                walk(node.left); walk(node.right)
+            elif isinstance(node, Unary):
+                walk(node.operand)
+            elif isinstance(node, Ternary):
+                walk(node.cond); walk(node.then); walk(node.else_)
+            elif isinstance(node, ListLit):
+                for it in node.items:
+                    walk(it)
+            elif isinstance(node, ExprStmt):
+                walk(node.expr)
+            elif isinstance(node, ReturnStmt):
+                walk(node.value)
+            elif isinstance(node, VarDecl):
+                if node.value is not None:
+                    walk(node.value)
+            elif isinstance(node, IfStmt):
+                walk(node.cond)
+                for st in node.then_block:
+                    walk(st)
+                for st in node.else_block:
+                    walk(st)
+            elif isinstance(node, ForStmt):
+                walk(node.iterable)
+                for st in node.body:
+                    walk(st)
+            elif isinstance(node, WhileStmt):
+                walk(node.cond)
+                for st in node.body:
+                    walk(st)
+
+        for node in self.program:
+            walk(node)
+        for fn in self.functions.values():
+            for st in fn.node.body:
+                walk(st)
+        return names
 
     def _refine_list_elem(self, arg, elem, scope):
         """Refine a bare element (Any) list variable on first push/insert."""
@@ -2244,6 +2660,25 @@ C_RUNTIME = r'''#include <stdio.h>
 
 static char poet_strbuf[POET_STRBUF_SIZE];
 static size_t poet_strbuf_len = 0;
+
+/* Result: value-or-error (no exceptions; checked by unwrap) */
+typedef struct { int ok; __int128 value; const char* err; } poet_res;
+
+static poet_res poet_ok(__int128 v) {
+    poet_res r; r.ok = 1; r.value = v; r.err = ""; return r;
+}
+static poet_res poet_fail(const char* msg) {
+    poet_res r; r.ok = 0; r.value = 0; r.err = msg; return r;
+}
+static int poet_res_is_ok(poet_res r) { return r.ok; }
+static const char* poet_res_err(poet_res r) { return r.err; }
+static __int128 poet_res_unwrap(poet_res r) {
+    if (!r.ok) {
+        fprintf(stderr, "runtime error: unwrap of a failed result: %s\n", r.err);
+        exit(1);
+    }
+    return r.value;
+}
 
 /* dynamic list header: len, capacity, data pointer */
 typedef struct { long long len; long long cap; __int128* data; } poet_li;
@@ -2759,6 +3194,14 @@ class Codegen:
             return self._list_c_type(ty)
         if ty.kind == 'Struct':
             return f'poet_s_{ty.element}'
+        if ty.kind == 'Result':
+            return 'poet_res'
+        if ty.kind == 'Func':
+            target = ty.element
+            tfn = self.a.functions.get(target) if target else None
+            if tfn is None:
+                return 'void*'
+            return f'poet_fn_{target}'
         return 'long long'
 
     def ty_or_default(self, node, default=INT):
@@ -2824,6 +3267,29 @@ class Codegen:
     def emit(self, program):
         self.out.append(C_RUNTIME)
 
+        # function-pointer typedefs
+        seen = set()
+        for fn in self.a.functions.values():
+            for pt in fn.param_types:
+                if pt is not None and pt.kind == 'Func' and pt.element and pt.element not in seen:
+                    seen.add(pt.element)
+        # also Func-typed locals (var: func_name;)
+        for name, node in self.a.top_vars.items():
+            vt = getattr(node, '_ty', None)
+            if vt is not None and vt.kind == 'Func' and vt.element:
+                seen.add(vt.element)
+        for target in sorted(seen):
+            tfn = self.a.functions.get(target)
+            if tfn is None:
+                continue
+            ret = self.ty_c(tfn.return_ty if tfn.return_ty is not None else VOID)
+            ps = [self.ty_c(pt) for pt in tfn.param_types]
+            if not ps:
+                ps = ['void']
+            self.line(f'typedef {ret} (*poet_fn_{target})({", ".join(ps)});')
+        if seen:
+            self.line('')
+
         # struct typedefs
         for sname, decl in self.a.structs.items():
             fields = []
@@ -2885,6 +3351,10 @@ class Codegen:
                     self.line(f'poet_l{sfx} {node.name} = '
                               f'poet_copy_{sfx}(&{node.value.name});')
                     continue
+                if ty is not None and ty.kind == 'List' and isinstance(node.value, Call):
+                    sfx = self._list_suffix(ty)
+                    self.line(f'poet_l{sfx} {node.name} = {self.expr_c(node.value)};')
+                    continue
                 self.line(self.var_decl_c(node, node.name))
                 continue
             self.emit_statement(node)
@@ -2928,7 +3398,7 @@ class Codegen:
                     t = f'const {t}'
                 params.append(f'{t} {p.name}')
         ret = self.c_return_type(fn)
-        self.line(f'{ret} {fn.name}({", ".join(params)}) {{')
+        self.line(f'{ret} {c_name(fn.name)}({", ".join(params)}) {{')
         self.indent = 1
         prev = self.current_function
         self.current_function = fn
@@ -2968,8 +3438,7 @@ class Codegen:
         if rt is None or rt.kind == 'Void':
             return 'void'
         if rt.kind == 'List':
-            raise PoetError(f"function '{fn.name}' cannot return a list (unsupported)",
-                            fn.node.line, fn.node.col, 'semantic')
+            return self._list_c_type(rt)
         return self.ty_c(rt)
 
     # -- statements --
@@ -3003,6 +3472,10 @@ class Codegen:
                     self.line(f'poet_l{sfx} {node.name} = '
                               f'poet_copy_{sfx}(&{node.value.name});')
                     return
+                if isinstance(node.value, Call):
+                    sfx = self._list_suffix(ty)
+                    self.line(f'poet_l{sfx} {node.name} = {self.expr_c(node.value)};')
+                    return
                 self.line(self.var_decl_c(node, node.name))
                 return
             init = self.expr_c(node.value) if node.value is not None else self.c_default(ty)
@@ -3030,6 +3503,28 @@ class Codegen:
             self.indent -= 1
             self.line('}')
             return
+        if isinstance(node, BreakStmt):
+            self.line('break;')
+            return
+        if isinstance(node, ContinueStmt):
+            self.line('continue;')
+            return
+        if isinstance(node, SwitchStmt):
+            subj = self.expr_c(node.subject)
+            sty = getattr(node.subject, '_ty', None)
+            if sty is not None and sty.kind == 'Int':
+                subj = f'(long long)({subj})'
+            self.line(f'switch ({subj}) {{')
+            self.indent += 1
+            for value, body in node.cases:
+                self.line(f'case {self.expr_c(value)}:')
+                self.indent += 1
+                self.emit_block(body)
+                self.line('break;')
+                self.indent -= 1
+            self.indent -= 1
+            self.line('}')
+            return
         if isinstance(node, ReturnStmt):
             fn = self.current_function
             if fn is not None and self.c_return_type(fn) == 'void':
@@ -3040,7 +3535,12 @@ class Codegen:
                                         node.line, node.col, 'semantic')
                 self.line('return;')
             else:
-                self.line(f'return {self.expr_c(node.value)};')
+                t = getattr(node.value, '_ty', None)
+                if t is not None and t.kind == 'List':
+                    sfx = self._list_suffix(t)
+                    self.line(f'return poet_copy_{sfx}(&{self.expr_c(node.value)});')
+                else:
+                    self.line(f'return {self.expr_c(node.value)};')
             return
         if isinstance(node, ExprStmt):
             expr = node.expr
@@ -3225,6 +3725,10 @@ class Codegen:
             idx = self.expr_c(node.index)
             if isinstance(node.base, Name):
                 bt = getattr(node.base, '_ty', None)
+                if bt is None or bt.kind != 'List':
+                    decl = self.a.top_vars.get(node.base.name)
+                    if decl is not None:
+                        bt = getattr(decl, '_ty', None)
                 if bt is not None and bt.kind == 'List' and self._is_dynamic_list(node.base.name):
                     sfx = self._list_suffix(bt)
                     return f'poet_dyn_get_{sfx}(&{base}, {idx})'
@@ -3302,6 +3806,16 @@ class Codegen:
                 lt = getattr(node.args[0], '_ty')
                 sfx = self._list_suffix(lt)
                 return f'poet_remove_{sfx}(&{args[0]}, {args[1]})'
+            if node.func == 'ok':
+                return f'poet_ok({args[0]})'
+            if node.func == 'fail':
+                return f'poet_fail({args[0]})'
+            if node.func == 'unwrap':
+                return f'poet_res_unwrap({args[0]})'
+            if node.func == 'is_ok':
+                return f'poet_res_is_ok({args[0]})'
+            if node.func == 'err_of':
+                return f'poet_res_err({args[0]})'
             if node.func == 'find':
                 return f'poet_str_find({args[0]}, {args[1]})'
             if node.func == 'slice':
@@ -3320,6 +3834,12 @@ class Codegen:
             if node.func == 'range':
                 raise PoetError('range() is only valid as a for-in iterable',
                                 node.line, node.col, 'semantic')
+            # call through a Func-typed variable/param
+            callee = node.func_expr if node.func_expr is not None else None
+            if isinstance(callee, Name):
+                cty = getattr(callee, '_ty', None)
+                if cty is not None and cty.kind == 'Func':
+                    return f'(*{callee.name})({", ".join(args)})'
             # list arguments expand to (pointer, length) parameter pair
             fn = self.a.functions.get(node.func)
             parts = []
@@ -3346,8 +3866,10 @@ class Codegen:
                             parts.append('0LL')
                     else:
                         parts.append(a_c)
-                return f'{node.func}({", ".join(parts)})'
-            return f'{node.func}({", ".join(args)})'
+                cname = node.func.replace('.', '__') if '.' in node.func else node.func
+                return f'{c_name(cname)}({", ".join(parts)})'
+            cname = node.func.replace('.', '__') if '.' in node.func else node.func
+            return f'{c_name(cname)}({", ".join(args)})'
 
     def _listlit_temp(self, lit, ty):
         """Emit a temp header for a list literal argument; returns the temp name."""

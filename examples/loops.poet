@@ -1,0 +1,15 @@
+for: i in range(0, 10) >
+  if (i == 3) >
+    break;
+  >;
+  log(i);
+>;
+log(-1);
+n: 0;
+while (n < 10) >
+  n :: n + 1;
+  if (n % 2 == 0) >
+    continue;
+  >;
+  log(n);
+>;

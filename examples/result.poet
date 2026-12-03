@@ -1,0 +1,15 @@
+divide: a, b >
+  if (b == 0, fail("divide by zero") : ok(a / b));
+>;
+r: divide(10, 2);
+if (is_ok(r)) >
+  log(unwrap(r));
+> else >
+  log(err_of(r));
+>;
+r2: divide(1, 0);
+if (is_ok(r2)) >
+  log(unwrap(r2));
+> else >
+  log(err_of(r2));
+>;

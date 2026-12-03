@@ -1,0 +1,6 @@
+pub square: x >
+  x * x;
+>;
+secret: x >
+  x * 100;
+>;

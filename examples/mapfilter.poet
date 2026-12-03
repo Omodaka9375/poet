@@ -1,0 +1,30 @@
+twice: x >
+  x * 2;
+>;
+isOdd: x >
+  x % 2 == 1;
+>;
+map: xs, n, f >
+  out: ();
+  for: i in range(0, n) >
+    push(out, f(xs[i]));
+  >;
+  out
+>;
+filter: xs, n, p >
+  out: ();
+  for: i in range(0, n) >
+    v: xs[i];
+    if (p(v)) >
+      push(out, v);
+    >;
+  >;
+  out
+>;
+nums: (1, 2, 3, 4, 5);
+mapped: map(nums, 5, twice);
+log(mapped[0]);
+log(mapped[4]);
+evens: filter(nums, 5, isOdd);
+log(evens[0]);
+log(evens[1]);

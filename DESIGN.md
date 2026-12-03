@@ -132,6 +132,63 @@ q: p;                          by-value copy (independent)
   value. No methods, no inheritance (per the deviations section).
 - Errors: unknown struct, unknown field, wrong initializer count.
 
+## Control flow
+
+- `break;` and `continue;` inside `for`/`while` (compile error outside a
+  loop).
+- `elif` chains: `if (c) > ... > elif (c2) > ... > else > ... >;` desugars
+  to nested IfStmts; the body-closing `>` before `elif`/`else` is consumed
+  by the block parser.
+- `switch (x) { case 1: > ... >; case 2: > ... >; };` compiles to a C
+  switch (subject cast to long long for Int); case values must match the
+  subject type; each body gets an automatic `break`.
+
+## Function values
+
+Functions are values: passing a function name as an argument gives the
+parameter a function-pointer type (`poet_fn_<target>` typedef). Calling a
+Func-typed parameter compiles to `(*p)(...)`; the call is checked against
+the referenced function's signature (arity at the call site, and the
+passed function must exist). This enables map/filter style helpers written
+in Poet itself (see examples/mapfilter.poet). Functions may also return
+dynamic lists (a deep copy of the header).
+
+## Namespaced modules
+
+```text
+use "shapes.poet" as sh;      namespaced import
+sh.square(9)                  dotted call -> mangled sh__square
+pub square: x > ... >;        exported
+secret: x > ... >;            private (calling sh.secret is a compile error)
+```
+
+Every top-level decl of a namespaced module is renamed `alias__name`
+(mangling); only `pub`-marked decls are reachable through the namespace.
+
+## Result-style errors
+
+No exceptions; value-or-error convention (keeps the no-GC model):
+
+```text
+divide: a, b >
+  if (b == 0, fail("divide by zero") : ok(a / b));
+>;
+r: divide(10, 2);
+if (is_ok(r)) > log(unwrap(r)); > else > log(err_of(r)); >;
+```
+
+- `ok(v)` -> Result with the value; `fail(msg)` -> Result with the message.
+- `is_ok(r)` -> Bool; `err_of(r)` -> the message; `unwrap(r)` -> the value
+  or a runtime abort: `unwrap of a failed result: <msg>` (exit 1).
+- All five are pure builtins. A Result cannot join with non-Result types.
+
+## C keyword escaping
+
+Poet has no reserved words beyond the frozen control set, so a program may
+name a function `double` or `switch`. Any identifier that collides with a
+C keyword is emitted as `poet_<name>` (uniform for functions, variables,
+parameters, and call sites).
+
 ## Strings
 
 Strings are C literals plus a linear scratch buffer for concatenation.
@@ -264,17 +321,21 @@ by every translated poem.
 
 `tests/run_tests.py`:
 
-- 14 golden programs (byte-for-byte stdout): hello, fib(56), fib(100),
+- 18 golden programs (byte-for-byte stdout): hello, fib(56), fib(100),
   factorial(10), consts, lists/indexing, strings, str(), classpath
-  imports, const-ref params, dynamic lists, structs, string built-ins.
-- 18 error cases (exit 2, located diagnostic): type error, const on
+  imports, const-ref params, dynamic lists, structs, string built-ins,
+  break/continue loops, elif+switch, function values, map/filter, Result.
+- 22 error cases (exit 2, located diagnostic): type error, const on
   variable, cyclic consts, impure pure-fn, duplicate declaration,
   undefined variable/function, const-list index OOB, const-ref element
   write, push into static/const/param lists, push in a pure function,
   list-to-non-list assignment, struct field/count/unknown errors,
-  string type errors.
-- 5 runtime cases (exit 1): division by zero, index OOB (variable and
-  constant index), pop from empty list, remove out of bounds.
+  string type errors, break/continue outside a loop, switch case-type
+  mismatch, unknown function passed as value, wrong arity through a
+  function param, private (non-pub) namespace member.
+- 6 runtime cases (exit 1): division by zero, index OOB (variable and
+  constant index), pop from empty list, remove out of bounds, unwrap of
+  a failed result.
 - 2 poem front-end cases.
 
 ## Deviations from Poet.md

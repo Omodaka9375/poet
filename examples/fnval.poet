@@ -1,0 +1,11 @@
+twice: x >
+  x * 2;
+>;
+thrice: x >
+  x * 3;
+>;
+apply: f, v >
+  f(v);
+>;
+log(apply(twice, 5));
+log(apply(thrice, 5));

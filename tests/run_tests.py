@@ -34,6 +34,11 @@ GOLDEN = [
     ('struct1.poet', '3\n4\n7\n7\n99\n8464\n', ''),
     ('strings2.poet',
      '8\n6\n-1\nHello\nWorld\ntrue\nfalse\ntrue\ntrue\ntrue\nHello World!\n5x\n', ''),
+    ('loops.poet', '0\n1\n2\n-1\n1\n3\n5\n7\n9\n', ''),
+    ('elif1.poet', 'two\nhit 5\n', ''),
+    ('fnval.poet', '10\n15\n', ''),
+    ('mapfilter.poet', '2\n10\n1\n3\n', ''),
+    ('result.poet', '5\ndivide by zero\n', ''),
 ]
 
 ERROR_CASES = [
@@ -64,6 +69,14 @@ ERROR_CASES = [
     ('s: "abc";\nlog(find(s, 1));\n', 'find() expects two strings'),
     ('s: "abc";\nlog(slice(s, 0, "x"));\n', 'slice() indexes must be Int'),
     ('n: 5;\nlog(len(n));\n', 'len() expects a list or string'),
+    ('if (1 > 0) >\n  break;\n>;\n', 'break outside a loop'),
+    ('if (1 > 0) >\n  continue;\n>;\n', 'continue outside a loop'),
+    ('n: 3;\nswitch (n) {\ncase 1: >\n  log(1);\n>;\ncase "x": >\n  log(2);\n>;\n};\n',
+     'case value type String does not match subject type Int'),
+    ('apply: f, v >\n  f(v);\n>;\nlog(apply(nofn, 5));\n', "variable 'nofn' is undefined"),
+    ('use "nsmod.poet" as sh;\nlog(sh.secret(7));\n', "'sh.secret' is not exported"),
+    ('twice: x >\n  x * 2;\n>;\napply: f, v >\n  f(v);\n>;\nlog(apply(twice, 5, 6));\n',
+     "expects 2 argument(s), got 3"),
 ]
 
 RUNTIME_CASES = [
@@ -72,6 +85,8 @@ RUNTIME_CASES = [
     ('nums: (10, 20, 30);\nlog(nums[5]);\n', 'index 5 out of bounds', 1),
     ('nums: ();\npop(nums);\n', 'pop from an empty list', 1),
     ('nums: ();\nremove(nums, 0);\n', 'index 0 out of bounds', 1),
+    ('divide: a, b >\n  if (b == 0, fail("div") : ok(a / b));\n>;\nr: divide(1, 0);\nv: unwrap(r);\nlog(v);\n',
+     'unwrap of a failed result: div', 1),
 ]
 
 POEM_CASES = [
@@ -97,14 +112,20 @@ def compile_and_run(name, classpath, run=True):
     return subprocess.run([exe], capture_output=True, text=True)
 
 
-def compile_source(tmp_name, source):
+def compile_source(tmp_name, source, extra_files=None):
     path = os.path.join(EXAMPLES, tmp_name)
     with open(path, 'w', encoding='utf-8') as fh:
         fh.write(source)
+    written = []
+    for fname, content in (extra_files or {}).items():
+        fpath = os.path.join(EXAMPLES, fname)
+        with open(fpath, 'w', encoding='utf-8') as fh:
+            fh.write(content)
+        written.append(fpath)
     exe = os.path.join(EXAMPLES, os.path.splitext(tmp_name)[0] + '.exe')
     r = subprocess.run([sys.executable, POET, 'compile', path],
                        capture_output=True, text=True)
-    for junk in (exe, exe[:-4] + '.c', path):
+    for junk in (exe, exe[:-4] + '.c', path) + tuple(written):
         if os.path.isfile(junk):
             os.remove(junk)
     return r
@@ -149,7 +170,10 @@ def main():
             print(f'PASS {name}')
 
     for i, (src, expected_err) in enumerate(ERROR_CASES):
-        r = compile_source(f'errcase{i}.poet', src)
+        extra = None
+        if 'nsmod.poet' in src:
+            extra = {'nsmod.poet': 'pub square: x >\n  x * x;\n>;\nsecret: x >\n  x * 100;\n>;\n'}
+        r = compile_source(f'errcase{i}.poet', src, extra_files=extra)
         if r.returncode == 0:
             failed += 1
             failures.append(f'FAIL errcase{i}: accepted invalid program: {src!r}')

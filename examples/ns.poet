@@ -1,0 +1,2 @@
+use "shapes.poet" as sh;
+log(sh.square(7));
