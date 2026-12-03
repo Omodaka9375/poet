@@ -2,3 +2,12 @@ examples/*.exe
 examples/*.c
 *.o
 __pycache__/
+examples/poem_out.poet
+examples/poem_out.c
+examples/poem_out.exe
+poem_std.poet
+examples/poem_out.poet
+examples/poem_out.c
+examples/poem_out.exe
+poem_std.poet
+poem_out.poet

@@ -1,0 +1,219 @@
+# Poet - Design
+
+Status: design freeze for the working implementation. The `Poet.md`
+wish-list and `defs` keywords table are the source of truth for the *idea*.
+Where this document makes a concrete choice that the wish-list leaves open,
+it is listed under "Deviations".
+
+## What Poet is
+
+A small domain-specific *compiled* language for gaming routines. Program is
+compiled to C and built natively. No GC. Deterministic memory ownership.
+
+## Compilation pipeline
+
+```
+.poet  -->  lexer  -->  recursive-descent parser (LL(1))  -->  AST
+        -->  semantic analysis (type inference, dependency graph,
+                                   const consistency, purity)
+        -->  constant evaluation (const expressions folded at compile time)
+        -->  C codegen  -->  clang  -->  native executable
+```
+
+CLI: `python poet.py compile <file.poet> [--run] [-o <exe>]`
+`python poet.py run <file.poet>`
+`python poet.py --classpath <dir> <file.poet>`
+
+## Grammar (EBNF)
+
+```
+program      := (import_stmt | decl | statement)* EOF
+import_stmt  := 'use' STRING ';'
+decl         := const_decl | var_decl | func_decl
+const_decl   := 'const' IDENT ':' expr ';'
+var_decl     := IDENT ('!')? ':' expr ';'      # also bare 'x;' and 'x!:'
+func_decl    := ('pure')? IDENT ':' (param (',' param)*)? '>' block '>;'
+param        := ('const')? IDENT
+block        := statement* '>;'                # in a function body a top-level
+                                               # '> expr ;' return also closes it
+statement    := var_decl | const_decl | func_decl | if_stmt | for_stmt
+             | while_stmt | return_stmt | expr_stmt
+return_stmt  := '>' expr ';'
+if_stmt      := 'if' '(' expr ')' '>' block ('else' '>' block)?
+for_stmt     := 'for' ':'? IDENT 'in' expr '>' block
+while_stmt   := 'while' ':'? '(' expr ')' '>' block
+expr_stmt    := expr ';'
+expr         := assignment
+assignment   := compare ('::' assignment)?
+compare      := additive (('=='|'!='|'<'|'<='|'>'|'>=') additive)?
+additive     := multiplicative (('+'|'-') multiplicative)*
+multiplicative := unary (('*'|'/'|'%') unary)*
+unary        := ('!'|'-') unary | postfix
+postfix      := primary ( '(' args? ')' | '[' expr ']' )*
+primary      := INT | FLOAT | STRING | 'true' | 'false'
+             | IDENT
+             | '(' expr ')'                      # grouped expression
+             | '(' (expr (',' expr)*)? ')'       # list literal / empty list
+             | 'if' '(' expr ',' expr ':' expr ')'   # ternary (depth-1 comma)
+```
+
+Key disambiguations:
+
+- The `for` header expression stops at `>`: `range(0, n) >` cannot be read
+  as "greater than" there.
+- The ternary `if (cond, then : else)` is chosen by scanning the
+  parenthesized contents for a depth-1 comma before parsing.
+- `f: x >` (function) vs `x: 1;` (variable) is decided by a two-token peek:
+  after `IDENT ':'` a parameter list ending in `>` is a function.
+- `>` terminates a block and `>;` closes it; a top-level `> expr ;` in a
+  function body is a return (the doc's `> a;` form).
+- A trailing bare `x;` statement in a function body is an implicit
+  `return x;` (the doc's `f: x >> x` prototype intent).
+
+## Types and structural inference
+
+| Poet type  | C type        | Notes                                    |
+|------------|---------------|------------------------------------------|
+| Int        | `__int128`    | 128-bit; prints and divides via runtime helpers |
+| Float      | `double`      |                                          |
+| String     | `char*`       | static literals, runtime concat via scratch buffer |
+| Bool       | `int`         | 0/1, prints as `true`/`false`            |
+| List<T>    | fixed array   | literal `(a, b, c)` has compile-time length N |
+| Void       | -             |                                          |
+
+- **Local inference for variables**: a variable declared with an
+  initializer takes the initializer's type. A bare `x;` takes the type of
+  its first assignment or use. A trailing bare `x;` is an implicit return.
+- **Global inference for functions**: a function's return type is the join
+  of explicit returns and the trailing expression. Param types are inferred
+  from call sites (joined across all sites); when no call site types a
+  param, body usage decides: a param that is indexed or for-in'd becomes
+  `List<T>`.
+- List parameters are passed as `(pointer, length)` pairs in C; inside the
+  body the length is available as `<name>_len`.
+- **Structural rules**: Int/Float numeric promotion (Int op Float ->
+  Float), `String + String -> String`, equality and ordering on
+  Int/Float/String/Bool, `&&`/`||`/`!` on Bool, ternary branches must
+  unify, no implicit Bool<->Int.
+
+## Declarations
+
+| Poet syntax              | Meaning                                  |
+|--------------------------|------------------------------------------|
+| `x: value;`              | typed by `value` (local inference)       |
+| `x;`                     | bare: inferred from first use/assign     |
+| `const x: value;`        | compile-time constant                    |
+| `x: (a, b, c);`          | list literal, fixed length               |
+| `x: ();`                 | empty list (sized by first assignment)   |
+| `x!: value;`             | deterministic ownership: file-scope static |
+| `x :: y;`                | assignment                               |
+| `a[i] :: v;`             | element assignment (bounds-checked)      |
+| `f: x, y > ... >;`       | free function                            |
+| `pure f: x > ... >;`     | pure function (checked)                  |
+| `f: const xs, n > ... >;`| const-ref list parameter (read-only)     |
+| `use "module.poet";`     | import (classpath resolution)            |
+
+## Indexing
+
+`nums[i]` reads element `i` (compile-time bounds check when the index is a
+constant, runtime check otherwise: `poet_at`). `nums[i] :: v;` writes
+element `i` (no bounds check on write; the array is fixed-size). A
+compile-time out-of-bounds constant index is a semantic error.
+
+## Dependency graph and constants
+
+- Edges from every top-level initializer; cycles (including self-cycles)
+  are rejected: `cyclic dependency: a -> b -> a`.
+- **Const consistency**: every transitive dependency of a `const` must be a
+  const. `const c: x;` with `x: 1;` is rejected.
+- Constants are evaluated in topological order at compile time; a `pure`
+  function may appear in a const initializer.
+
+## Purity
+
+`pure f: ... >` is opt-in and checked. A pure function body may not call
+`log`/`range` or any non-pure function, may not read non-const top-level
+variables, and may not assign external variables. `len` and `str` are
+pure. A pure function may be called from a const initializer.
+
+## Built-ins
+
+| Builtin              | Semantics                                       |
+|----------------------|-------------------------------------------------|
+| `log(x)`             | prints value + newline (impure)                 |
+| `range(a, b)`        | for-in iterator a..b-1                          |
+| `len(list)`          | element count (pure)                            |
+| `str(x)`             | Int/Float/Bool/String to String (pure)          |
+
+## Error model
+
+All diagnostics carry `file:line:col` and a stable `[kind]` tag. Compilation
+fails with exit code 2; the generated C reports `runtime error: <meaning>`
+on stderr and exits with code 1. Runtime checks: division by zero,
+out-of-bounds indexing, string scratch-buffer overflow.
+
+## 128-bit integers
+
+Int is `__int128`. Printing uses a custom `poet_log_i128` (printf has no
+128-bit format on MSVC). Division/modulo use `poet_div_ll`/`poet_mod_ll`:
+the 64-bit fast path when both operands fit, else a portable
+restoring-division loop (clang's `__divti3` is unavailable under the
+MSVC-compatible lld linker). `fib(100)` = 354224848179261915075 is a
+golden test.
+
+## Poem front-end
+
+`python poem.py <file.poem> --emit-std` translates the `defs` keyword
+syntax to a Poet program on stdout (write it to a file and compile).
+
+Mapping (frozen):
+- bracketed words and bare words: non-keyword content words become Poet
+  variables; function words (`and`, `cause`, `so`, `but`, `just`, `like`,
+  `when`) are connectors, not variables.
+- `Roses [are] red` / `Sky [is] blue` -> assignments (red=1, blue=2,
+  from the defs color rows); `[few]` -> 3, `[one]` -> 1 (from defs).
+- `Who are you (5, 56)?` -> `You are number 61.` (sum, the defs
+  execution-call example).
+- `Who are you?` -> identity query on the subject variable.
+- `I think of [them] [all]` -> count printout (`them` = 3 from poem_std.poet).
+- `[what] [do] I [do]?` -> reflexive printout (`i_do`).
+- All logs are deferred to the end of the program so the final values print.
+
+poem_std.poet holds the shared poem state (`them`, `i_do`) and is imported
+by every translated poem.
+
+## Build
+
+- `Makefile` with `CC ?= clang`. `g++` on this machine is the GNU Arm
+  Embedded Toolchain 10.2.1 (cross-compiler, cannot build native Windows
+  executables); clang 22.1.7 (`x86_64-pc-windows-msvc`) is the native
+  toolchain. Documented substitution for the wish-list's g++.
+- `make test` / `make verify`: full golden suite.
+- `make all`: build every example.
+- `make clean`.
+
+## Tests
+
+`tests/run_tests.py`:
+
+- 7 golden programs (byte-for-byte stdout): hello, fib(56), factorial(10),
+  consts, lists/indexing, strings, classpath imports.
+- Error cases (exit 2, located diagnostic): type error, const on variable,
+  cyclic consts, impure pure-fn, duplicate declaration, undefined
+  variable/function.
+- Runtime case (exit 1): `log(1/0)` -> `division by zero`.
+
+## Deviations from Poet.md
+
+- **g++ -> clang**: the installed g++ is the ARM embedded cross-toolchain.
+- **`x;` allowed as a bare declaration**: only at top level or as an
+  implicit return; elsewhere a bare repeat is a no-op.
+- **No-reserved-keywords claim**: the control keywords (`use`, `const`,
+  `pure`, `if`, `else`, `for`, `in`, `while`, `true`, `false`) are
+  reserved; every word in the `defs` table is a valid identifier.
+- **`d x:();` variable-as-type**: not implemented (ambiguous, unused in
+  the functional examples).
+- **Class declaration sketch in Poet.md**: not implemented; free
+  functions cover the gaming-routine examples.
+- **Lists are fixed-size**: sized at declaration (or from the first
+  assignment for empty lists); no growth. Indexing is bounds-checked.

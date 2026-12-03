@@ -148,7 +148,8 @@ def lex(src, file):
             tokens.append(Token('OROR', '||', start_line, start_col)); i += 2; col += 2; continue
         single = {'!': 'BANG', '+': 'PLUS', '-': 'MINUS', '*': 'STAR', '/': 'SLASH',
                   '%': 'PERCENT', '(': 'LPAREN', ')': 'RPAREN', ',': 'COMMA',
-                  ';': 'SEMI', '>': 'GT', '<': 'LT', ':': 'COLON'}
+                  ';': 'SEMI', '>': 'GT', '<': 'LT', ':': 'COLON',
+                  '[': 'LBRACKET', ']': 'RBRACKET'}
         if c in single:
             tokens.append(Token(single[c], c, start_line, start_col))
             i += 1
@@ -204,6 +205,12 @@ class ListLit(Node):
 class Call(Node):
     func: str = ''
     args: list = field(default_factory=list)
+
+
+@dataclass
+class Index(Node):
+    base: object = None
+    index: object = None
 
 
 @dataclass
@@ -361,6 +368,9 @@ class Parser:
             return True
         if after.kind == 'IDENT' and self.peek(3).kind in ('GT', 'COMMA'):
             return True
+        if after.kind == 'KW_CONST' and self.peek(3).kind == 'IDENT' and \
+                self.peek(4).kind in ('GT', 'COMMA'):
+            return True
         return False
 
     def parse(self):
@@ -381,6 +391,14 @@ class Parser:
             if self.is_function_head():
                 return self.parse_function_decl(pure=False)
             return self.parse_statement()
+        return self.parse_statement()
+
+    def parse_statement_in_function(self):
+        # a statement inside a body: only func/param forms with KW_CONST matter
+        return self.parse_statement()
+
+    def parse_statement_in_function(self):
+        # a statement inside a body: only func/param forms with KW_CONST matter
         return self.parse_statement()
 
     def parse_import(self):
@@ -659,21 +677,30 @@ class Parser:
 
     def parse_postfix(self):
         node = self.parse_primary()
-        while self.check('LPAREN'):
-            if not isinstance(node, Name):
-                raise PoetError('only a function name can be called', self.file, self.peek().line, self.peek().col, 'parse')
-            call_tok = self.next()
-            args = []
-            if not self.check('RPAREN'):
-                args.append(self.parse_expression())
-                while self.check('COMMA'):
-                    self.next()
+        while True:
+            if self.check('LPAREN'):
+                if not isinstance(node, Name):
+                    raise PoetError('only a function name can be called', self.file, self.peek().line, self.peek().col, 'parse')
+                call_tok = self.next()
+                args = []
+                if not self.check('RPAREN'):
                     args.append(self.parse_expression())
-            self.expect('RPAREN')
-            call = Call(call_tok.line, call_tok.col)
-            call.func = node.name
-            call.args = args
-            node = call
+                    while self.check('COMMA'):
+                        self.next()
+                        args.append(self.parse_expression())
+                self.expect('RPAREN')
+                call = Call(call_tok.line, call_tok.col)
+                call.func = node.name
+                call.args = args
+                node = call
+                continue
+            if self.check('LBRACKET'):
+                lb = self.next()
+                index = self.parse_expression()
+                self.expect('RBRACKET')
+                node = Index(lb.line, lb.col, base=node, index=index)
+                continue
+            break
         return node
 
     def parse_primary(self):
@@ -835,7 +862,7 @@ class FuncInfo:
     return_ty: object = None
 
 
-BUILTINS_PURE = {'len', 'range'}
+BUILTINS_PURE = {'len', 'range', 'str'}
 BUILTINS_ALL = {'log', 'len', 'range'}
 
 
@@ -847,6 +874,7 @@ class Analyzer:
         self.top_vars = {}        # name -> VarDecl (top level)
         self.functions = {}       # name -> FuncInfo
         self.const_values = {}
+        self.top_reassigns = []
 
     # -- imports --
     def resolve_imports(self, program, visited, import_stack):
@@ -900,8 +928,16 @@ class Analyzer:
                     raise PoetError(f"'{node.name}' is already declared", node.line, node.col, 'semantic')
                 self.consts[node.name] = node
             elif isinstance(node, VarDecl):
-                if node.name in self.consts or node.name in self.top_vars:
-                    raise PoetError(f"'{node.name}' is already declared", node.line, node.col, 'semantic')
+                if node.name in self.consts:
+                    raise PoetError(f"'{node.name}' is already declared as a const", node.line, node.col, 'semantic')
+                if node.name in self.top_vars:
+                    # second top-level appearance: an assignment to the same var
+                    node._is_assign = True
+                    first = self.top_vars[node.name]
+                    node._ty = getattr(first, '_ty', ANY)
+                    node._list_len = getattr(first, '_list_len', 0)
+                    self.top_reassigns.append(node)
+                    continue
                 self.top_vars[node.name] = node
             elif isinstance(node, FuncDecl):
                 if node.name in self.functions:
@@ -1004,16 +1040,73 @@ class Analyzer:
             for st in fn.node.body:
                 self._collect_calls_stmt(st, body_scope, sites)
 
+        # list usage: a param that is indexed or for-in'd in the body is a list
+        def body_uses_list(fn, param_name):
+            found = []
+
+            def walk(node):
+                if isinstance(node, Index) and isinstance(node.base, Name) and \
+                        node.base.name == param_name:
+                    found.append(True)
+                    return
+                if isinstance(node, ForStmt) and isinstance(node.iterable, Name) and \
+                        node.iterable.name == param_name:
+                    found.append(True)
+                    return
+                if isinstance(node, Binary):
+                    walk(node.left); walk(node.right)
+                elif isinstance(node, Unary):
+                    walk(node.operand)
+                elif isinstance(node, Ternary):
+                    walk(node.cond); walk(node.then); walk(node.else_)
+                elif isinstance(node, ListLit):
+                    for it in node.items:
+                        walk(it)
+                elif isinstance(node, Call):
+                    for a in node.args:
+                        walk(a)
+                elif isinstance(node, ExprStmt):
+                    walk(node.expr)
+                elif isinstance(node, ReturnStmt):
+                    walk(node.value)
+                elif isinstance(node, VarDecl):
+                    if node.value is not None:
+                        walk(node.value)
+                elif isinstance(node, IfStmt):
+                    walk(node.cond)
+                    for st in node.then_block:
+                        walk(st)
+                    for st in node.else_block:
+                        walk(st)
+                elif isinstance(node, ForStmt):
+                    walk(node.iterable)
+                    for st in node.body:
+                        walk(st)
+                elif isinstance(node, WhileStmt):
+                    walk(node.cond)
+                    for st in node.body:
+                        walk(st)
+
+            for st in fn.node.body:
+                walk(st)
+            return bool(found)
+
         for name, fn in self.functions.items():
             arg_lists = sites.get(name, [])
             for i in range(len(fn.params)):
                 types = [al[i] for al in arg_lists if i < len(al)]
                 if not types:
-                    fn.param_types[i] = ANY
+                    if body_uses_list(fn, fn.params[i].name):
+                        fn.param_types[i] = Ty('List', ANY)
+                    else:
+                        fn.param_types[i] = ANY
                     continue
                 merged = types[0]
                 for t in types[1:]:
                     merged = join_types(merged, t)
+                if merged is not None and merged.kind != 'List' and \
+                        body_uses_list(fn, fn.params[i].name):
+                    merged = Ty('List', merged)
                 fn.param_types[i] = merged if merged is not None else ANY
 
         for fn in self.functions.values():
@@ -1098,6 +1191,12 @@ class Analyzer:
             elif isinstance(st, ExprStmt):
                 last_ty = t
                 last_is_expr = True
+            elif isinstance(st, VarDecl) and st.value is None:
+                # bare 'x;' as the last statement: implicit return of x
+                if st is fn.node.body[-1]:
+                    last_ty = t
+                    last_is_expr = True
+                    st._bare_return = True
             else:
                 last_ty = None
                 last_is_expr = False
@@ -1119,7 +1218,7 @@ class Analyzer:
                 existing = scope.lookup_var(node.name)
                 if existing is None:
                     raise PoetError(f"variable '{node.name}' is undefined", node.line, node.col, 'semantic')
-                return existing.ty
+                return existing.ty  # bare repeat of an existing var: no-op
             t = self.type_check_expr(node.value, scope)
             existing = scope.lookup_var(node.name)
             if existing is not None:
@@ -1192,6 +1291,17 @@ class Analyzer:
     def type_check_expr(self, node, scope):
         t = self._type_check_expr_inner(node, scope)
         node._ty = t
+        if isinstance(node, IntLit):
+            node._const_value = node.value
+        elif isinstance(node, Unary) and node.op == '-' and                 isinstance(node.operand, IntLit):
+            node._const_value = -node.operand.value
+        elif isinstance(node, Binary) and node.op in ('+', '-', '*') and                 isinstance(node.left, IntLit) and isinstance(node.right, IntLit):
+            if node.op == '+':
+                node._const_value = node.left.value + node.right.value
+            elif node.op == '-':
+                node._const_value = node.left.value - node.right.value
+            else:
+                node._const_value = node.left.value * node.right.value
         return t
 
     def _type_check_expr_inner(self, node, scope):
@@ -1240,6 +1350,28 @@ class Analyzer:
             right = self.type_check_expr(node.right, scope)
             op = node.op
             if op == '::':
+                if isinstance(node.left, Index):
+                    bt = self.type_check_expr(node.left.base, scope)
+                    it = self.type_check_expr(node.left.index, scope)
+                    if isinstance(node.left.base, Name):
+                        cinfo = scope.lookup_var(node.left.base.name)
+                        if cinfo is not None and getattr(cinfo, 'const', False):
+                            raise PoetError(
+                                f"cannot modify elements of const list '{node.left.base.name}'",
+                                node.line, node.col, 'semantic')
+                    if bt.kind != 'List':
+                        raise PoetError(f'element assignment requires a list (got {bt})',
+                                        node.line, node.col, 'semantic')
+                    if not (it.is_numeric() or it.kind == 'Any'):
+                        raise PoetError(f'index must be Int (got {it})',
+                                        node.line, node.col, 'semantic')
+                    vt = self.type_check_expr(node.right, scope)
+                    elem = bt.element if bt.element is not None else ANY
+                    merged = join_types(elem, vt)
+                    if merged is None:
+                        raise PoetError(f'cannot store {vt} in list of {elem}',
+                                        node.line, node.col, 'semantic')
+                    return vt
                 if not isinstance(node.left, Name):
                     raise PoetError('assignment target must be a variable name',
                                     node.line, node.col, 'semantic')
@@ -1327,6 +1459,23 @@ class Analyzer:
                                     node.line, node.col, 'semantic')
                 return BOOL
             raise PoetError(f'unsupported binary operator {op}', node.line, node.col, 'semantic')
+        if isinstance(node, Index):
+            bt = self.type_check_expr(node.base, scope)
+            it = self.type_check_expr(node.index, scope)
+            if bt.kind != 'List' and bt.kind != 'Any':
+                raise PoetError(f'indexing requires a list (got {bt})', node.line, node.col, 'semantic')
+            if not (it.is_numeric() or it.kind == 'Any'):
+                raise PoetError(f'index must be Int (got {it})', node.line, node.col, 'semantic')
+            elem = bt.element if bt.element is not None else ANY
+            if isinstance(node.base, Name):
+                info = scope.lookup_var(node.base.name)
+                if info is not None and info.node is not None:
+                    length = getattr(info.node, '_list_len', None)
+                    idx = getattr(node.index, '_const_value', None)
+                    if idx is not None and length is not None and not (0 <= idx < max(length, 1)):
+                        raise PoetError(f'index {idx} out of bounds for list of length {length}',
+                                        node.line, node.col, 'semantic')
+            return elem
         if isinstance(node, Ternary):
             c = self.type_check_expr(node.cond, scope)
             t = self.type_check_expr(node.then, scope)
@@ -1355,6 +1504,14 @@ class Analyzer:
                 if t.kind != 'List' and t.kind != 'Any':
                     raise PoetError(f'len() expects a list (got {t})', node.line, node.col, 'semantic')
                 return INT
+            if node.func == 'str':
+                if len(node.args) != 1:
+                    raise PoetError('str() expects exactly 1 argument', node.line, node.col, 'semantic')
+                t = self.type_check_expr(node.args[0], scope)
+                if t.kind not in ('Int', 'Float', 'String', 'Bool', 'Any'):
+                    raise PoetError(f'str() expects Int, Float, String or Bool (got {t})',
+                                    node.line, node.col, 'semantic')
+                return STRING
             if node.func == 'range':
                 if len(node.args) != 2:
                     raise PoetError('range() expects exactly 2 arguments', node.line, node.col, 'semantic')
@@ -1374,6 +1531,11 @@ class Analyzer:
                 t = self.type_check_expr(arg, scope)
                 arg_types.append(t)
                 p_ty = fn.param_types[i] if i < len(fn.param_types) else ANY
+                if p_ty is not None and p_ty.kind == 'List':
+                    if t.kind != 'List':
+                        raise PoetError(f"argument type {t} does not match list parameter "
+                                        f"in call to '{node.func}'", node.line, node.col, 'semantic')
+                    continue
                 merged = join_types(p_ty, t)
                 if merged is None:
                     raise PoetError(f"argument type {t} does not match parameter type {p_ty} "
@@ -1781,20 +1943,65 @@ static char* poet_str_concat(const char* a, const char* b) {
     return dst;
 }
 
-static long long poet_div_ll(long long a, long long b) {
-    if (b == 0) {
-        fprintf(stderr, "runtime error: division by zero\n");
-        exit(1);
-    }
-    return a / b;
+static int poet_u128_shr1(unsigned __int128* v) {
+    int lo = (int)(*v & 1);
+    *v >>= 1;
+    return lo;
 }
 
-static long long poet_mod_ll(long long a, long long b) {
+static __int128 poet_div_ll(__int128 a, __int128 b) {
     if (b == 0) {
         fprintf(stderr, "runtime error: division by zero\n");
         exit(1);
     }
-    return a % b;
+    if (a >= -9223372036854775807LL - 1 && a <= 9223372036854775807LL &&
+        b >= -9223372036854775807LL - 1 && b <= 9223372036854775807LL) {
+        return (long long)a / (long long)b;
+    }
+    /* restoring division on unsigned 128-bit */
+    unsigned __int128 ua = a < 0 ? (unsigned __int128)(-(a + 1)) + 1 : (unsigned __int128)a;
+    unsigned __int128 ub = b < 0 ? (unsigned __int128)(-(b + 1)) + 1 : (unsigned __int128)b;
+    int neg = (a < 0) != (b < 0);
+    unsigned __int128 q = 0, r = 0;
+    for (int i = 127; i >= 0; i--) {
+        r <<= 1;
+        r |= (ua >> i) & 1;
+        if (r >= ub) {
+            r -= ub;
+            q |= (unsigned __int128)1 << i;
+        }
+    }
+    if (neg) {
+        q = (unsigned __int128)(q - 1) ; /* two's complement negate */
+        q = ~q + 1;
+    }
+    return (__int128)q;
+}
+
+static __int128 poet_mod_ll(__int128 a, __int128 b) {
+    if (b == 0) {
+        fprintf(stderr, "runtime error: division by zero\n");
+        exit(1);
+    }
+    if (a >= -9223372036854775807LL - 1 && a <= 9223372036854775807LL &&
+        b >= -9223372036854775807LL - 1 && b <= 9223372036854775807LL) {
+        return (long long)a % (long long)b;
+    }
+    unsigned __int128 ua = a < 0 ? (unsigned __int128)(-(a + 1)) + 1 : (unsigned __int128)a;
+    unsigned __int128 ub = b < 0 ? (unsigned __int128)(-(b + 1)) + 1 : (unsigned __int128)b;
+    unsigned __int128 q = 0, r = 0;
+    for (int i = 127; i >= 0; i--) {
+        r <<= 1;
+        r |= (ua >> i) & 1;
+        if (r >= ub) {
+            r -= ub;
+            q |= (unsigned __int128)1 << i;
+        }
+    }
+    if (a < 0 && r != 0) {
+        r = ub - r;
+    }
+    return (__int128)r;
 }
 
 static double poet_div_f(double a, double b) {
@@ -1805,7 +2012,101 @@ static double poet_div_f(double a, double b) {
     return a / b;
 }
 
+static __int128 poet_at(const __int128* a, long long i, long long n) {
+    if (i < 0 || i >= n) {
+        fprintf(stderr, "runtime error: index %lld out of bounds (length %lld)\n", i, n);
+        exit(1);
+    }
+    return a[i];
+}
+
 static void poet_log_int(long long v) { printf("%lld\n", v); }
+
+static char* poet_str_from_i128(__int128 v) {
+    char tmp[48];
+    int pos = 0;
+    unsigned __int128 u;
+    size_t need = 1;
+    if (v < 0) {
+        need += 1;
+        u = (unsigned __int128)(-(v + 1)) + 1;
+    } else {
+        u = (unsigned __int128)v;
+    }
+    if (u == 0) {
+        tmp[pos++] = '0';
+    }
+    while (u > 0) {
+        tmp[pos++] = (char)('0' + (int)(u % 10));
+        u /= 10;
+    }
+    need += (size_t)pos;
+    if (need + 1 > POET_STRBUF_SIZE - poet_strbuf_len) {
+        fprintf(stderr, "runtime error: string scratch buffer overflow\n");
+        exit(1);
+    }
+    char* dst = poet_strbuf + poet_strbuf_len;
+    size_t w = 0;
+    if (v < 0) {
+        dst[w++] = '-';
+    }
+    while (pos > 0) {
+        dst[w++] = tmp[--pos];
+    }
+    dst[w] = 0;
+    poet_strbuf_len += w;
+    return dst;
+}
+
+static char* poet_str_from_float(double v) {
+    if (POET_STRBUF_SIZE - poet_strbuf_len < 40) {
+        fprintf(stderr, "runtime error: string scratch buffer overflow\n");
+        exit(1);
+    }
+    char* dst = poet_strbuf + poet_strbuf_len;
+    snprintf(dst, 40, "%g", v);
+    size_t n = strlen(dst);
+    poet_strbuf_len += n;
+    return dst;
+}
+
+static char* poet_str_from_bool(int v) {
+    if (POET_STRBUF_SIZE - poet_strbuf_len < 7) {
+        fprintf(stderr, "runtime error: string scratch buffer overflow\n");
+        exit(1);
+    }
+    char* dst = poet_strbuf + poet_strbuf_len;
+    if (v) {
+        memcpy(dst, "true", 5);
+    } else {
+        memcpy(dst, "false", 6);
+    }
+    poet_strbuf_len += v ? 4 : 5;
+    return dst;
+}
+
+static void poet_log_i128(__int128 v) {
+    char buf[48];
+    int pos = 0;
+    unsigned __int128 u;
+    if (v < 0) {
+        putchar('-');
+        u = (unsigned __int128)(-(v + 1)) + 1;
+    } else {
+        u = (unsigned __int128)v;
+    }
+    if (u == 0) {
+        putchar('0');
+    }
+    while (u > 0) {
+        buf[pos++] = (char)('0' + (int)(u % 10));
+        u /= 10;
+    }
+    while (pos > 0) {
+        putchar(buf[--pos]);
+    }
+    putchar('\n');
+}
 static void poet_log_float(double v) { printf("%g\n", v); }
 static void poet_log_bool(int v) { printf("%s\n", v ? "true" : "false"); }
 static void poet_log_str(const char* v) { printf("%s\n", v); }
@@ -1838,15 +2139,29 @@ class Codegen:
             return self._list_len_of(expr.name, ty)
         return None
 
+    def _indexable_len(self, base):
+        if isinstance(base, ListLit):
+            return len(base.items)
+        if isinstance(base, Name):
+            if self.current_function is not None and \
+                    any(p.name == base.name for p in self.current_function.params):
+                return None  # param: runtime length (name_len), poet_at uses it
+            decl = self.a.top_vars.get(base.name)
+            if decl is not None:
+                length = getattr(decl, '_list_len', None)
+                if length:
+                    return length
+        return None
+
     def line(self, s):
         self.out.append('    ' * self.indent + s)
 
     # -- type mapping --
     def ty_c(self, ty):
         if ty is None or ty.kind == 'Any':
-            return 'long long'
+            return '__int128'
         if ty.kind == 'Int':
-            return 'long long'
+            return '__int128'
         if ty.kind == 'Float':
             return 'double'
         if ty.kind == 'String':
@@ -1984,10 +2299,16 @@ class Codegen:
     def emit_function(self, fn):
         params = []
         for p, ty in zip(fn.params, fn.param_types):
-            t = self.ty_c(ty)
-            if p.const:
-                t = f'const {t}'
-            params.append(f'{t} {p.name}')
+            if ty is not None and ty.kind == 'List':
+                elem = self.ty_c(ty.element) if ty.element is not None and ty.element.kind != 'Any' else '__int128'
+                cv = 'const ' if p.const else ''
+                params.append(f'{cv}{elem}* {p.name}')
+                params.append(f'long long {p.name}_len')
+            else:
+                t = self.ty_c(ty)
+                if p.const:
+                    t = f'const {t}'
+                params.append(f'{t} {p.name}')
         ret = self.c_return_type(fn)
         self.line(f'{ret} {fn.name}({", ".join(params)}) {{')
         self.indent = 1
@@ -2042,6 +2363,10 @@ class Codegen:
         if isinstance(node, FuncDecl):
             return
         if isinstance(node, VarDecl):
+            if node.value is None:
+                if getattr(node, '_bare_return', False):
+                    self.line(f'return {node.name};')
+                return  # bare 'x;' repeat: no-op (var already declared)
             if getattr(node, '_is_assign', False):
                 self.emit_assign_stmt(node.name, node.value)
                 return
@@ -2089,6 +2414,15 @@ class Codegen:
             return
         if isinstance(node, ExprStmt):
             expr = node.expr
+            if isinstance(expr, Binary) and expr.op == '::' and isinstance(expr.left, Index):
+                base = expr.left.base
+                idx = self.expr_c(expr.left.index)
+                if isinstance(base, Name):
+                    self.line(f'{base.name}[{idx}] = {self.expr_c(expr.right)};')
+                else:
+                    raise PoetError('element assignment target must be a list variable',
+                                    node.line, node.col, 'semantic')
+                return
             if isinstance(expr, Binary) and expr.op == '::' and isinstance(expr.left, Name):
                 self.emit_assign_stmt(expr.left.name, expr.right)
                 return
@@ -2139,14 +2473,14 @@ class Codegen:
         elif t.kind == 'Bool':
             self.line(f'poet_log_bool({c});')
         else:
-            self.line(f'poet_log_int({c});')
+            self.line(f'poet_log_i128({c});')
 
     def emit_for(self, node):
         it = node.iterable
         if isinstance(it, Call) and it.func == 'range':
             start = self.expr_c(it.args[0])
             end = self.expr_c(it.args[1])
-            self.line(f'for (long long {node.var} = {start}; {node.var} < {end}; ++{node.var}) {{')
+            self.line(f'for (__int128 {node.var} = {start}; {node.var} < {end}; ++{node.var}) {{')
             self.indent += 1
             self.emit_block(node.body)
             self.indent -= 1
@@ -2169,6 +2503,20 @@ class Codegen:
         if isinstance(it, Name):
             length = self._list_len_of(it.name, t)
             if length is None:
+                # function parameter lists carry a runtime length (name_len)
+                is_param = False
+                if self.current_function is not None:
+                    is_param = any(p.name == it.name for p in self.current_function.params)
+                if is_param:
+                    elem_ty = t.element if t.element is not None else INT
+                    elem = self.ty_c(elem_ty) if elem_ty.kind != 'Any' else '__int128'
+                    self.line(f'for (long long __i = 0; __i < {it.name}_len; ++__i) {{')
+                    self.indent += 1
+                    self.line(f'{elem} {node.var} = {it.name}[__i];')
+                    self.emit_block(node.body)
+                    self.indent -= 1
+                    self.line('}')
+                    return
                 raise PoetError(f"cannot determine the length of list '{it.name}'",
                                 node.line, node.col, 'semantic')
             elem_ty = t.element if t.element is not None else INT
@@ -2208,6 +2556,16 @@ class Codegen:
             return '1' if node.value else '0'
         if isinstance(node, Name):
             return node.name
+        if isinstance(node, Index):
+            base = self.expr_c(node.base)
+            idx = self.expr_c(node.index)
+            length = self._indexable_len(node.base)
+            if length is not None:
+                return f'poet_at({base}, {idx}, {length}LL)'
+            if isinstance(node.base, Name) and self.current_function is not None and \
+                    any(p.name == node.base.name for p in self.current_function.params):
+                return f'poet_at({base}, {idx}, {base}_len)'
+            return f'({base})[{idx}]'
         if isinstance(node, Unary):
             if node.op == '!':
                 return f'(!({self.expr_c(node.operand)}))'
@@ -2248,9 +2606,35 @@ class Codegen:
                     if length is not None:
                         return f'{length}LL'
                 return f'(long long)(sizeof({args[0]}) / sizeof({args[0]}[0]))'
+            if node.func == 'str':
+                arg = node.args[0]
+                t = getattr(arg, '_ty', None) or INT
+                a0 = args[0]
+                if t.kind == 'String':
+                    return a0
+                if t.kind == 'Float':
+                    return f'poet_str_from_float({a0})'
+                if t.kind == 'Bool':
+                    return f'poet_str_from_bool({a0})'
+                return f'poet_str_from_i128({a0})'
             if node.func == 'range':
                 raise PoetError('range() is only valid as a for-in iterable',
                                 node.line, node.col, 'semantic')
+            # list arguments expand to (array, length) parameter pair
+            fn = self.a.functions.get(node.func)
+            parts = []
+            if fn is not None:
+                for a_node, a_c in zip(node.args, args):
+                    at = getattr(a_node, '_ty', None)
+                    if at is not None and at.kind == 'List':
+                        parts.append(a_c)
+                        length = self._list_len_of_expr(a_node, at)
+                        if length is None:
+                            length = getattr(a_node, '_list_len', None)
+                        parts.append(f'{length}LL' if length is not None else '0LL')
+                    else:
+                        parts.append(a_c)
+                return f'{node.func}({", ".join(parts)})'
             return f'{node.func}({", ".join(args)})'
         raise PoetError(f'unhandled expression {type(node).__name__}', node.line, node.col, 'semantic')
 

@@ -1,0 +1,7 @@
+n: 42;
+f: 2.5;
+flag: true;
+log(str(n) + " items");
+log("rate=" + str(f));
+log("ok=" + str(flag));
+log(str(n * n) + " squares");

@@ -3,7 +3,7 @@
 
 Runs the compiler on examples/ and compares stdout byte-for-byte against
 expected values. Error-path cases must fail with a located diagnostic and
-exit code 2. A runtime-error case must exit 1 with a stderr message.
+exit code 2. Runtime-error cases must exit 1 with a stderr message.
 
 Run:  python tests/run_tests.py   (or: make test)
 """
@@ -14,18 +14,22 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 POET = os.path.join(ROOT, 'poet.py')
+POEM = os.path.join(ROOT, 'poem.py')
 EXAMPLES = os.path.join(ROOT, 'examples')
-LIB = os.path.join(ROOT, 'lib')
 
 GOLDEN = [
     # (file, expected stdout, classpath)
     ('hello.poet', 'Hello World\n', ''),
     ('fib.poet', '225851433717\n', ''),
+    ('fib100.poet', '354224848179261915075\n', ''),
     ('factorial.poet', '3628800\n', ''),
     ('consts.poet', '16\n', ''),
     ('lists.poet', '14\n5\n2\n3\n', ''),
+    ('index.poet', '10\n30\n99\n139\n', ''),
     ('strings.poet', 'Hello World Again!\n', ''),
+    ('strtest.poet', '42 items\nrate=2.5\nok=true\n1764 squares\n', ''),
     ('imports.poet', '81\n', 'lib'),
+    ('constref.poet', '10\n', ''),
 ]
 
 ERROR_CASES = [
@@ -34,14 +38,24 @@ ERROR_CASES = [
     ('x: 1;\nconst c: x;\n', "const 'c' depends on non-constant 'x'"),
     ('const a: b;\nconst b: a;\n', 'cyclic dependency: a -> b -> a'),
     ('pure bad: x >\n  log(x);\n>;\nbad(1);\n', "declared pure but it calls the non-pure builtin log()"),
-    ('x: 1;\nx: 2;\n', "'x' is already declared"),
+    ('x: 1;\nconst x: 2;\n', "'x' is already declared"),
     ('log(nothing);\n', "variable 'nothing' is undefined"),
     ('log(missing(1));\n', "function 'missing' is undefined"),
+    ('nums: (10, 20, 30);\nlog(nums[5]);\n', 'index 5 out of bounds for list of length 3'),
+    ('sumall: const xs, n >\n  xs[0] :: 7;\n  0;\n>;\ndata: (1, 2, 3, 4);\nlog(sumall(data, 4));\n',
+     "cannot modify elements of const list 'xs'"),
 ]
 
 RUNTIME_CASES = [
-    # (source, expected stderr substring, expected exit code)
     ('log(1/0);\n', 'division by zero', 1),
+    ('nums: (10, 20, 30);\ni: 5;\nlog(nums[i]);\n', 'index 5 out of bounds', 1),
+]
+
+POEM_CASES = [
+    # (poem source, expected stdout)
+    ('[Who] [are] You (5, 56)?\n', 'You are number 61\n'),
+    ('Roses [are] red, Sky [is] blue.\n[cause] Roses [are] [few], Sky [is] [one].\n',
+     '3\n1\n'),
 ]
 
 
@@ -51,38 +65,47 @@ def compile_and_run(name, classpath, run=True):
     cmd = [sys.executable, POET]
     if classpath:
         cmd += ['--classpath', classpath]
-    cmd += ['compile' if not run else 'run', src]
+    cmd += ['run' if run else 'compile', src]
     if run:
         return subprocess.run(cmd, capture_output=True, text=True)
-    # compile only: build the exe, do not execute
-    cmd = [sys.executable, POET]
-    if classpath:
-        cmd += ['--classpath', classpath]
-    cmd += ['compile', src]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         return r
     return subprocess.run([exe], capture_output=True, text=True)
 
 
-def compile_source(tmp_name, source, classpath=''):
-    """Compile an inline source snippet; returns the CompletedProcess."""
+def compile_source(tmp_name, source):
     path = os.path.join(EXAMPLES, tmp_name)
     with open(path, 'w', encoding='utf-8') as fh:
         fh.write(source)
     exe = os.path.join(EXAMPLES, os.path.splitext(tmp_name)[0] + '.exe')
-    cmd = [sys.executable, POET]
-    if classpath:
-        cmd += ['--classpath', classpath]
-    cmd += ['compile', path]
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    if r.returncode == 0 and os.path.isfile(exe):
-        os.remove(exe)
-    os.remove(path)
-    cfile = os.path.join(EXAMPLES, os.path.splitext(tmp_name)[0] + '.c')
-    if os.path.isfile(cfile):
-        os.remove(cfile)
+    r = subprocess.run([sys.executable, POET, 'compile', path],
+                       capture_output=True, text=True)
+    for junk in (exe, exe[:-4] + '.c', path):
+        if os.path.isfile(junk):
+            os.remove(junk)
     return r
+
+
+def run_poem_case(source):
+    poem_file = os.path.join(EXAMPLES, 'poemcase.poem')
+    poet_file = os.path.join(EXAMPLES, 'poemcase.poet')
+    with open(poem_file, 'w', encoding='utf-8') as fh:
+        fh.write(source)
+    r1 = subprocess.run([sys.executable, POEM, poem_file, '--emit-std'],
+                        capture_output=True, text=True, cwd=ROOT)
+    if r1.returncode != 0:
+        return r1
+    with open(poet_file, 'w', encoding='utf-8') as fh:
+        fh.write(r1.stdout)
+    r2 = subprocess.run([sys.executable, POET, '--classpath', ROOT,
+                         'run', poet_file], capture_output=True, text=True)
+    for junk in (poem_file, poet_file,
+                 os.path.join(EXAMPLES, 'poemcase.c'),
+                 os.path.join(EXAMPLES, 'poemcase.exe')):
+        if os.path.isfile(junk):
+            os.remove(junk)
+    return r2
 
 
 def main():
@@ -121,8 +144,7 @@ def main():
             fh.write(src)
         r = subprocess.run([sys.executable, POET, 'run', path],
                            capture_output=True, text=True)
-        os.remove(path)
-        for junk in (exe, exe[:-4] + '.c'):
+        for junk in (path, exe, exe[:-4] + '.c'):
             if os.path.isfile(junk):
                 os.remove(junk)
         if r.returncode != expected_code or expected_err not in r.stderr:
@@ -131,6 +153,18 @@ def main():
         else:
             passed += 1
             print(f'PASS rtcase{i} (exit {expected_code}, {expected_err})')
+
+    for i, (src, expected) in enumerate(POEM_CASES):
+        r = run_poem_case(src)
+        if r.returncode != 0:
+            failed += 1
+            failures.append(f'FAIL poemcase{i}: exit {r.returncode}: {r.stderr}')
+        elif r.stdout != expected:
+            failed += 1
+            failures.append(f'FAIL poemcase{i}: got {r.stdout!r}, want {expected!r}')
+        else:
+            passed += 1
+            print(f'PASS poemcase{i}')
 
     print(f'\n{passed} passed, {failed} failed')
     for f in failures:

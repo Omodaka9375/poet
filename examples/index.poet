@@ -1,0 +1,10 @@
+nums: (10, 20, 30);
+log(nums[0]);
+log(nums[2]);
+nums[1] :: 99;
+log(nums[1]);
+sum: 0;
+for: i in range(0, 3) >
+  sum :: sum + nums[i];
+>;
+log(sum);
