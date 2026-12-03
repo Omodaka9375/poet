@@ -54,6 +54,7 @@ KEYWORDS = {
     'use': 'KW_USE', 'const': 'KW_CONST', 'pure': 'KW_PURE',
     'if': 'KW_IF', 'else': 'KW_ELSE', 'for': 'KW_FOR', 'in': 'KW_IN',
     'while': 'KW_WHILE', 'true': 'KW_TRUE', 'false': 'KW_FALSE',
+    'struct': 'KW_STRUCT',
 }
 
 
@@ -149,7 +150,8 @@ def lex(src, file):
         single = {'!': 'BANG', '+': 'PLUS', '-': 'MINUS', '*': 'STAR', '/': 'SLASH',
                   '%': 'PERCENT', '(': 'LPAREN', ')': 'RPAREN', ',': 'COMMA',
                   ';': 'SEMI', '>': 'GT', '<': 'LT', ':': 'COLON',
-                  '[': 'LBRACKET', ']': 'RBRACKET'}
+                  '[': 'LBRACKET', ']': 'RBRACKET', '.': 'DOT',
+                  '{': 'LBRACE', '}': 'RBRACE'}
         if c in single:
             tokens.append(Token(single[c], c, start_line, start_col))
             i += 1
@@ -211,6 +213,24 @@ class Call(Node):
 class Index(Node):
     base: object = None
     index: object = None
+
+
+@dataclass
+class Member(Node):
+    obj: object = None
+    field: str = ''
+
+
+@dataclass
+class StructDecl(Node):
+    name: str = ''
+    fields: list = field(default_factory=list)
+
+
+@dataclass
+class StructInit(Node):
+    sname: str = ''
+    values: list = field(default_factory=list)
 
 
 @dataclass
@@ -358,6 +378,26 @@ class Parser:
         self.i = save
         raise PoetError('unclosed parenthesis', self.file, self.peek().line, self.peek().col, 'parse')
 
+    def parse_struct_decl(self):
+        kw = self.expect('KW_STRUCT')
+        name_tok = self.expect('IDENT', 'a struct name')
+        self.expect('COLON')
+        self.expect('LBRACE')
+        fields = []
+        while not self.check('RBRACE'):
+            ft = self.expect('IDENT', 'a field name')
+            fields.append(ft.text)
+            if self.check('SEMI'):
+                self.next()
+            elif self.check('COMMA'):
+                self.next()
+        self.expect('RBRACE')
+        self.expect('SEMI')
+        node = StructDecl(kw.line, kw.col)
+        node.name = name_tok.text
+        node.fields = fields
+        return node
+
     def is_function_head(self):
         """At IDENT: decide whether this starts a function declaration.
         Form: IDENT ':' (param (',' param)*)? '>'"""
@@ -387,6 +427,8 @@ class Parser:
             return self.parse_const_decl()
         if tok.kind == 'KW_PURE':
             return self.parse_function_decl(pure=True)
+        if tok.kind == 'KW_STRUCT':
+            return self.parse_struct_decl()
         if tok.kind == 'IDENT':
             if self.is_function_head():
                 return self.parse_function_decl(pure=False)
@@ -434,6 +476,24 @@ class Parser:
             node.value = None
             return node
         self.expect('COLON')
+        if self.check('KW_STRUCT'):
+            # inline struct type definition: p: struct { x, y };
+            kw = self.next()
+            self.expect('LBRACE')
+            fields = []
+            while not self.check('RBRACE'):
+                ft = self.expect('IDENT', 'a field name')
+                fields.append(ft.text)
+                if self.check('SEMI'):
+                    self.next()
+                elif self.check('COMMA'):
+                    self.next()
+            self.expect('RBRACE')
+            self.expect('SEMI')
+            node = StructDecl(kw.line, kw.col)
+            node.name = name_tok.text
+            node.fields = fields
+            return node
         value = self.parse_expression()
         self.expect('SEMI')
         node = VarDecl(name_tok.line, name_tok.col)
@@ -503,6 +563,8 @@ class Parser:
             return self.parse_const_decl()
         if tok.kind == 'KW_PURE':
             return self.parse_function_decl(pure=True)
+        if tok.kind == 'KW_STRUCT':
+            return self.parse_struct_decl()
         if tok.kind == 'KW_IF':
             return self.parse_if_or_ternary()
         if tok.kind == 'KW_FOR':
@@ -700,6 +762,11 @@ class Parser:
                 self.expect('RBRACKET')
                 node = Index(lb.line, lb.col, base=node, index=index)
                 continue
+            if self.check('DOT'):
+                dot = self.next()
+                ft = self.expect('IDENT', 'a field name')
+                node = Member(dot.line, dot.col, obj=node, field=ft.text)
+                continue
             break
         return node
 
@@ -722,6 +789,16 @@ class Parser:
             return BoolLit(tok.line, tok.col, value=False)
         if tok.kind == 'IDENT':
             self.next()
+            if self.check('LBRACE'):
+                self.next()
+                values = []
+                if not self.check('RBRACE'):
+                    values.append(self.parse_expression())
+                    while self.check('COMMA'):
+                        self.next()
+                        values.append(self.parse_expression())
+                self.expect('RBRACE')
+                return StructInit(tok.line, tok.col, sname=tok.text, values=values)
             return Name(tok.line, tok.col, name=tok.text)
         if tok.kind == 'KW_IF':
             return self.parse_ternary()
@@ -862,9 +939,9 @@ class FuncInfo:
     return_ty: object = None
 
 
-BUILTINS_PURE = {'len', 'range', 'str'}
+BUILTINS_PURE = {'len', 'range', 'str', 'find', 'slice'}
 BUILTINS_MUTATORS = {'push', 'pop', 'insert', 'remove'}
-BUILTINS_ALL = {'log', 'len', 'range', 'str'} | BUILTINS_MUTATORS
+BUILTINS_ALL = {'log', 'len', 'range', 'str', 'find', 'slice'} | BUILTINS_MUTATORS
 
 
 class Analyzer:
@@ -874,6 +951,7 @@ class Analyzer:
         self.consts = {}          # name -> ConstDecl
         self.top_vars = {}        # name -> VarDecl (top level)
         self.functions = {}       # name -> FuncInfo
+        self.structs = {}         # name -> StructDecl (field order list)
         self.const_values = {}
         self.top_reassigns = []
         self.current_fn = None
@@ -947,6 +1025,12 @@ class Analyzer:
                 self.functions[node.name] = FuncInfo(node.name, node.pure, node,
                                                      params=list(node.params),
                                                      param_types=[ANY] * len(node.params))
+            elif isinstance(node, StructDecl):
+                if node.name in self.structs:
+                    raise PoetError(f"struct '{node.name}' is already declared", node.line, node.col, 'semantic')
+                if not node.fields:
+                    raise PoetError(f"struct '{node.name}' has no fields", node.line, node.col, 'semantic')
+                self.structs[node.name] = node
 
         top_scope = Scope()
 
@@ -1224,6 +1308,8 @@ class Analyzer:
             return VOID
         if isinstance(node, ConstDecl):
             return self.type_check_expr(node.value, scope)
+        if isinstance(node, StructDecl):
+            return VOID
         if isinstance(node, VarDecl):
             if node.value is None:
                 existing = scope.lookup_var(node.name)
@@ -1305,6 +1391,67 @@ class Analyzer:
         self._fold_const_value(node)
         return t
 
+    def struct_field_ty(self, decl, field, obj_node):
+        """Field type: positional inference from the initializing StructInit,
+        else Any. Mutates nothing."""
+        init = None
+        if isinstance(obj_node, Name):
+            init = self._find_struct_init(obj_node.name)
+        elif isinstance(obj_node, StructInit):
+            init = obj_node
+        if init is None:
+            return ANY
+        idx = decl.fields.index(field)
+        if idx < len(init.values):
+            vt = getattr(init.values[idx], '_ty', None)
+            return vt if vt is not None else ANY
+        return ANY
+
+    def _remember_field_write(self, sname, member, ty):
+        """Record the refined type of a field on the base variable's init."""
+        obj = member.obj
+        if not isinstance(obj, Name):
+            return
+        init = self._find_struct_init(obj.name)
+        if init is None:
+            return
+        decl = self.structs.get(sname)
+        if decl is None:
+            return
+        idx = decl.fields.index(member.field)
+        while len(init.values) < len(decl.fields):
+            init.values.append(None)
+        if init.values[idx] is None or not isinstance(init.values[idx], Node):
+            # store a marker node carrying the type
+            marker = Name(member.line, member.col, name='')
+            marker._ty = ty
+            marker._marker = True
+            init.values[idx] = marker
+        elif getattr(init.values[idx], '_marker', False):
+            init.values[idx]._ty = ty
+
+    def _find_struct_init(self, var_name):
+        """Find the StructInit that initialized a top-level or local variable."""
+        top = self.top_vars.get(var_name)
+        if top is not None and isinstance(top.value, StructInit):
+            return top.value
+        # search function bodies / statement list for 'var_name: Struct { ... };'
+        stack = list(self.program)
+        while stack:
+            node = stack.pop()
+            if isinstance(node, VarDecl) and node.name == var_name and \
+                    isinstance(node.value, StructInit):
+                return node.value
+            if isinstance(node, FuncDecl):
+                stack.extend(node.body)
+            elif isinstance(node, IfStmt):
+                stack.extend(node.then_block); stack.extend(node.else_block)
+            elif isinstance(node, ForStmt):
+                stack.extend(node.body)
+            elif isinstance(node, WhileStmt):
+                stack.extend(node.body)
+        return None
+
     def _fold_const_value(self, node):
         if isinstance(node, IntLit):
             node._const_value = node.value
@@ -1366,6 +1513,24 @@ class Analyzer:
             right = self.type_check_expr(node.right, scope)
             op = node.op
             if op == '::':
+                if isinstance(node.left, Member):
+                    ot = self.type_check_expr(node.left.obj, scope)
+                    if ot.kind != 'Struct':
+                        raise PoetError(f'writing a field requires a struct (got {ot})',
+                                        node.line, node.col, 'semantic')
+                    decl = self.structs.get(ot.element)
+                    if decl is None or node.left.field not in decl.fields:
+                        raise PoetError(f"struct '{ot.element}' has no field '{node.left.field}'",
+                                        node.line, node.col, 'semantic')
+                    vt = self.type_check_expr(node.right, scope)
+                    ft = self.struct_field_ty(decl, node.left.field, node.left.obj)
+                    merged = join_types(ft, vt)
+                    if merged is None:
+                        raise PoetError(f'field {node.left.field!r} of {ot.element} is '
+                                        f'{ft}; cannot store {vt}',
+                                        node.line, node.col, 'semantic')
+                    self._remember_field_write(ot.element, node.left, merged)
+                    return vt
                 if isinstance(node.left, Index):
                     bt = self.type_check_expr(node.left.base, scope)
                     it = self.type_check_expr(node.left.index, scope)
@@ -1502,6 +1667,28 @@ class Analyzer:
                     raise PoetError(f'index {idx} out of bounds for list of length {length}',
                                     node.line, node.col, 'semantic')
             return elem
+        if isinstance(node, Member):
+            ot = self.type_check_expr(node.obj, scope)
+            if ot.kind != 'Struct':
+                raise PoetError(f"field access requires a struct (got {ot})",
+                                node.line, node.col, 'semantic')
+            decl = self.structs.get(ot.element)
+            if decl is None:
+                raise PoetError(f"unknown struct '{ot.element}'", node.line, node.col, 'semantic')
+            if node.field not in decl.fields:
+                raise PoetError(f"struct '{decl.name}' has no field '{node.field}'",
+                                node.line, node.col, 'semantic')
+            return self.struct_field_ty(decl, node.field, node.obj)
+        if isinstance(node, StructInit):
+            decl = self.structs.get(node.sname)
+            if decl is None:
+                raise PoetError(f"unknown struct '{node.sname}'", node.line, node.col, 'semantic')
+            if len(node.values) != len(decl.fields):
+                raise PoetError(f"struct '{decl.name}' expects {len(decl.fields)} value(s), "
+                                f'got {len(node.values)}', node.line, node.col, 'semantic')
+            for i, v in enumerate(node.values):
+                self.type_check_expr(v, scope)
+            return Ty('Struct', decl.name)
         if isinstance(node, Ternary):
             c = self.type_check_expr(node.cond, scope)
             t = self.type_check_expr(node.then, scope)
@@ -1527,9 +1714,31 @@ class Analyzer:
                 if len(node.args) != 1:
                     raise PoetError('len() expects exactly 1 argument', node.line, node.col, 'semantic')
                 t = self.type_check_expr(node.args[0], scope)
-                if t.kind != 'List' and t.kind != 'Any':
-                    raise PoetError(f'len() expects a list (got {t})', node.line, node.col, 'semantic')
+                if t.kind not in ('List', 'String', 'Any'):
+                    raise PoetError(f'len() expects a list or string (got {t})',
+                                    node.line, node.col, 'semantic')
                 return INT
+            if node.func == 'find':
+                if len(node.args) != 2:
+                    raise PoetError('find() expects exactly 2 arguments', node.line, node.col, 'semantic')
+                a = self.type_check_expr(node.args[0], scope)
+                b = self.type_check_expr(node.args[1], scope)
+                if a.kind != 'String' or b.kind != 'String':
+                    raise PoetError(f'find() expects two strings (got {a}, {b})',
+                                    node.line, node.col, 'semantic')
+                return INT
+            if node.func == 'slice':
+                if len(node.args) != 3:
+                    raise PoetError('slice() expects exactly 3 arguments', node.line, node.col, 'semantic')
+                a = self.type_check_expr(node.args[0], scope)
+                b = self.type_check_expr(node.args[1], scope)
+                c = self.type_check_expr(node.args[2], scope)
+                if a.kind != 'String':
+                    raise PoetError(f'slice() expects a string (got {a})',
+                                    node.line, node.col, 'semantic')
+                if not (b.is_numeric() or b.kind == 'Any') or not (c.is_numeric() or c.kind == 'Any'):
+                    raise PoetError('slice() indexes must be Int', node.line, node.col, 'semantic')
+                return STRING
             if node.func == 'str':
                 if len(node.args) != 1:
                     raise PoetError('str() expects exactly 1 argument', node.line, node.col, 'semantic')
@@ -2303,6 +2512,32 @@ static poet_ls poet_copy_s(const poet_ls* src) {
     return d;
 }
 
+static int poet_str_cmp(const char* a, const char* b) { return strcmp(a, b); }
+
+static long long poet_str_len(const char* s) { return (long long)strlen(s); }
+
+static long long poet_str_find(const char* hay, const char* needle) {
+    const char* p = strstr(hay, needle);
+    return p ? (long long)(p - hay) : -1LL;
+}
+
+static const char* poet_str_slice(const char* s, long long start, long long end) {
+    long long n = (long long)strlen(s);
+    if (start < 0) start = 0;
+    if (end > n) end = n;
+    if (start > end) { start = end; }
+    size_t need = (size_t)(end - start) + 1;
+    if (need + 1 > POET_STRBUF_SIZE - poet_strbuf_len) {
+        fprintf(stderr, "runtime error: string scratch buffer overflow\n");
+        exit(1);
+    }
+    char* dst = poet_strbuf + poet_strbuf_len;
+    memcpy(dst, s + start, (size_t)(end - start));
+    dst[end - start] = 0;
+    poet_strbuf_len += (size_t)(end - start);
+    return dst;
+}
+
 static void poet_log_int(long long v) { printf("%lld\n", v); }
 
 static char* poet_str_from_i128(__int128 v) {
@@ -2423,6 +2658,42 @@ class Codegen:
             return self._list_len_of(expr.name, ty)
         return None
 
+    def _struct_field_ctype(self, sname, field):
+        """C type of a struct field: positional inference from initializers."""
+        decl = self.a.structs[sname]
+        idx = decl.fields.index(field)
+        for node in self.a.program:
+            pass
+        # find the first StructInit for this struct
+        init = self._first_struct_init(sname)
+        if init is not None and idx < len(init.values):
+            vt = getattr(init.values[idx], '_ty', None)
+            if vt is not None and vt.kind != 'Any':
+                if vt.kind == 'List':
+                    raise PoetError(f'struct field {field!r} of {sname} cannot be a list',
+                                    None, None, None, 'semantic')
+                if vt.kind == 'Struct':
+                    return f'poet_s_{vt.element}'
+                return self.ty_c(vt)
+        return '__int128'
+
+    def _first_struct_init(self, sname):
+        stack = list(self.a.program)
+        while stack:
+            node = stack.pop()
+            if isinstance(node, VarDecl) and isinstance(node.value, StructInit) and \
+                    node.value.sname == sname:
+                return node.value
+            if isinstance(node, FuncDecl):
+                stack.extend(node.body)
+            elif isinstance(node, IfStmt):
+                stack.extend(node.then_block); stack.extend(node.else_block)
+            elif isinstance(node, ForStmt):
+                stack.extend(node.body)
+            elif isinstance(node, WhileStmt):
+                stack.extend(node.body)
+        return None
+
     def _elem_suffix(self, elem_ty):
         """C struct suffix for a list element type."""
         k = elem_ty.kind if elem_ty is not None and elem_ty.kind != 'Any' else 'Int'
@@ -2486,6 +2757,8 @@ class Codegen:
             return 'void'
         if ty.kind == 'List':
             return self._list_c_type(ty)
+        if ty.kind == 'Struct':
+            return f'poet_s_{ty.element}'
         return 'long long'
 
     def ty_or_default(self, node, default=INT):
@@ -2551,6 +2824,19 @@ class Codegen:
     def emit(self, program):
         self.out.append(C_RUNTIME)
 
+        # struct typedefs
+        for sname, decl in self.a.structs.items():
+            fields = []
+            for f in decl.fields:
+                ft = self._struct_field_ctype(sname, f)
+                fields.append(f'    {ft} {f};')
+            self.line(f'typedef struct {{')
+            for f in fields:
+                self.line(f)
+            self.line(f'}} poet_s_{sname};')
+        if self.a.structs:
+            self.line('')
+
         # consts
         for name, node in self.a.consts.items():
             ty = node._cty
@@ -2583,7 +2869,7 @@ class Codegen:
         self.indent = 1
 
         for node in program:
-            if isinstance(node, (ConstDecl, FuncDecl, ImportStmt)):
+            if isinstance(node, (ConstDecl, FuncDecl, ImportStmt, StructDecl)):
                 continue
             if isinstance(node, VarDecl):
                 if node.static:
@@ -2694,6 +2980,8 @@ class Codegen:
             return
         if isinstance(node, FuncDecl):
             return
+        if isinstance(node, StructDecl):
+            return
         if isinstance(node, VarDecl):
             if node.value is None:
                 if getattr(node, '_bare_return', False):
@@ -2704,6 +2992,9 @@ class Codegen:
                 return
             # fresh declaration
             ty = self.ty_or_default(node)
+            if ty.kind == 'Struct':
+                self.line(f'{self.ty_c(ty)} {node.name} = {self.expr_c(node.value)};')
+                return
             if ty.kind == 'List':
                 if isinstance(node.value, Name) and \
                         getattr(node.value, '_ty', None) is not None and \
@@ -2753,6 +3044,10 @@ class Codegen:
             return
         if isinstance(node, ExprStmt):
             expr = node.expr
+            if isinstance(expr, Binary) and expr.op == '::' and isinstance(expr.left, Member):
+                obj_c = self.expr_c(expr.left.obj)
+                self.line(f'({obj_c}).{expr.left.field} = {self.expr_c(expr.right)};')
+                return
             if isinstance(expr, Binary) and expr.op == '::' and isinstance(expr.left, Index):
                 base = expr.left.base
                 idx = self.expr_c(expr.left.index)
@@ -2911,6 +3206,20 @@ class Codegen:
             return '1' if node.value else '0'
         if isinstance(node, Name):
             return node.name
+        if isinstance(node, StructInit):
+            decl = self.a.structs.get(node.sname)
+            parts = []
+            for v in node.values:
+                if v is None:
+                    parts.append('0')
+                else:
+                    parts.append(self.expr_c(v))
+            if decl is not None and len(parts) < len(decl.fields):
+                parts.extend(['0'] * (len(decl.fields) - len(parts)))
+            return f'(poet_s_{node.sname}){{ {", ".join(parts)} }}'
+        if isinstance(node, Member):
+            obj = self.expr_c(node.obj)
+            return f'({obj}).{node.field}'
         if isinstance(node, Index):
             base = self.expr_c(node.base)
             idx = self.expr_c(node.index)
@@ -2941,6 +3250,11 @@ class Codegen:
                 return f'({l} + {r})'
             if op == '::':
                 return f'({l} = {r})'
+            if op in ('==', '!=', '<', '<=', '>', '>='):
+                lt = getattr(node.left, '_ty', None)
+                if lt is not None and lt.kind == 'String':
+                    return f'(strcmp({l}, {r}) {op} 0)'
+                return f'({l} {op} {r})'
             if op == '/':
                 lt = getattr(node.left, '_ty', None)
                 rt = getattr(node.right, '_ty', None)
@@ -2988,6 +3302,10 @@ class Codegen:
                 lt = getattr(node.args[0], '_ty')
                 sfx = self._list_suffix(lt)
                 return f'poet_remove_{sfx}(&{args[0]}, {args[1]})'
+            if node.func == 'find':
+                return f'poet_str_find({args[0]}, {args[1]})'
+            if node.func == 'slice':
+                return f'poet_str_slice({args[0]}, {args[1]}, {args[2]})'
             if node.func == 'str':
                 arg = node.args[0]
                 t = getattr(arg, '_ty', None) or INT

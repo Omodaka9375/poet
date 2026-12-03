@@ -31,6 +31,9 @@ GOLDEN = [
     ('imports.poet', '81\n', 'lib'),
     ('constref.poet', '10\n', ''),
     ('dynlist.poet', '0\n5\n10\n50\n15\n6\n50\n5\n20\n4\n95\n999\n10\n', ''),
+    ('struct1.poet', '3\n4\n7\n7\n99\n8464\n', ''),
+    ('strings2.poet',
+     '8\n6\n-1\nHello\nWorld\ntrue\nfalse\ntrue\ntrue\ntrue\nHello World!\n5x\n', ''),
 ]
 
 ERROR_CASES = [
@@ -52,6 +55,15 @@ ERROR_CASES = [
     ('pure bad: x >\n  s: ();\n  push(s, 1);\n  s;\n>;\n',
      "declared pure but it calls the non-pure builtin push()"),
     ('a: 1;\nb: (1, 2);\na :: b;\n', "cannot assign a list to 'a'"),
+    ('point: struct { x, y };\np: point { 1, 2 };\np.z :: 5;\n',
+     "struct 'point' has no field 'z'"),
+    ('point: struct { x, y };\np: point { 1 };\n',
+     "struct 'point' expects 2 value(s), got 1"),
+    ('p: point { 1, 2 };\n', "unknown struct 'point'"),
+    ('s: "abc";\nn: 1;\nlog(s + n);\n', "operator '+' cannot be applied to String and Int"),
+    ('s: "abc";\nlog(find(s, 1));\n', 'find() expects two strings'),
+    ('s: "abc";\nlog(slice(s, 0, "x"));\n', 'slice() indexes must be Int'),
+    ('n: 5;\nlog(len(n));\n', 'len() expects a list or string'),
 ]
 
 RUNTIME_CASES = [

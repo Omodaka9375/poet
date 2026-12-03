@@ -113,6 +113,41 @@ Key disambiguations:
 | `f: const xs, n > ... >;`| const-ref list parameter (read-only)     |
 | `use "module.poet";`     | import (classpath resolution)            |
 
+## Structs
+
+```text
+point: struct { x, y };        named type
+point2: struct { x, y };       also fine (structural: same field names+types)
+p: point { 3, 4 };             positional initializer
+p.x                            field read
+p.x :: 7                       field write
+q: p;                          by-value copy (independent)
+```
+
+- Fields are positionally typed by their initializers (Int/Float/String/
+  Bool/nested struct). A field cannot be a list.
+- Field type-checking uses the initializer types; later writes must match
+  (joined).
+- Structs are plain C structs: pass by value to functions and return by
+  value. No methods, no inheritance (per the deviations section).
+- Errors: unknown struct, unknown field, wrong initializer count.
+
+## Strings
+
+Strings are C literals plus a linear scratch buffer for concatenation.
+Built-ins (all pure):
+
+| Call                | Meaning                                        |
+|---------------------|------------------------------------------------|
+| `len(s)`            | string length                                  |
+| `find(s, sub)`      | index of first occurrence, or -1               |
+| `slice(s, a, b)`    | substring [a, b) into the scratch buffer       |
+| `str(x)`            | value to string                                |
+
+Comparison operators (`==`, `!=`, `<`, `<=`, `>`, `>=`) on two strings
+compile to `strcmp`. Concatenation stays `s + t`. Clamped slice bounds
+(start<0 clamps to 0; end beyond length clamps to length).
+
 ## Indexing
 
 `nums[i]` reads element `i` (compile-time bounds check when the index is a
@@ -229,14 +264,15 @@ by every translated poem.
 
 `tests/run_tests.py`:
 
-- 12 golden programs (byte-for-byte stdout): hello, fib(56), fib(100),
+- 14 golden programs (byte-for-byte stdout): hello, fib(56), fib(100),
   factorial(10), consts, lists/indexing, strings, str(), classpath
-  imports, const-ref params, dynamic lists.
-- 14 error cases (exit 2, located diagnostic): type error, const on
+  imports, const-ref params, dynamic lists, structs, string built-ins.
+- 18 error cases (exit 2, located diagnostic): type error, const on
   variable, cyclic consts, impure pure-fn, duplicate declaration,
   undefined variable/function, const-list index OOB, const-ref element
   write, push into static/const/param lists, push in a pure function,
-  list-to-non-list assignment.
+  list-to-non-list assignment, struct field/count/unknown errors,
+  string type errors.
 - 5 runtime cases (exit 1): division by zero, index OOB (variable and
   constant index), pop from empty list, remove out of bounds.
 - 2 poem front-end cases.

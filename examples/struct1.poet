@@ -1,0 +1,17 @@
+point: struct { x, y };
+p: point { 3, 4 };
+log(p.x);
+log(p.y);
+p.x :: 7;
+log(p.x);
+q: p;
+q.x :: 99;
+log(p.x);
+log(q.x);
+dist: a, b >
+  dx: a.x - b.x;
+  dy: a.y - b.y;
+  dx*dx + dy*dy;
+>;
+d: dist(p, q);
+log(d);

@@ -1,0 +1,14 @@
+s: "Hello World";
+log(len(s));
+log(find(s, "World"));
+log(find(s, "nope"));
+log(slice(s, 0, 5));
+log(slice(s, 6, 11));
+log(s == "Hello World");
+log(s == "Nope");
+log(s != "Nope");
+log("apple" < "banana");
+log("b" > "a");
+t: s + "!";
+log(t);
+log(str(5) + "x");
