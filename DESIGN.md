@@ -78,7 +78,7 @@ Key disambiguations:
 | Float      | `double`      |                                          |
 | String     | `char*`       | static literals, runtime concat via scratch buffer |
 | Bool       | `int`         | 0/1, prints as `true`/`false`            |
-| List<T>    | fixed array   | literal `(a, b, c)` has compile-time length N |
+| List<T>    | `poet_li/lF/lS` | dynamic growable header (len, cap, data) |
 | Void       | -             |                                          |
 
 - **Local inference for variables**: a variable declared with an
@@ -116,9 +116,42 @@ Key disambiguations:
 ## Indexing
 
 `nums[i]` reads element `i` (compile-time bounds check when the index is a
-constant, runtime check otherwise: `poet_at`). `nums[i] :: v;` writes
-element `i` (no bounds check on write; the array is fixed-size). A
-compile-time out-of-bounds constant index is a semantic error.
+constant AND the list is fixed-size: consts and `x!:` statics; runtime check
+otherwise: `poet_dyn_get_*` / `poet_at`). `nums[i] :: v;` writes element `i`
+(bounded-checked via `poet_dyn_set_*` on dynamic lists). A compile-time
+out-of-bounds constant index into a fixed-size list is a semantic error.
+
+## Dynamic lists
+
+Every non-static, non-const list is a dynamic growable list backed by a
+heap buffer. It is a C struct `{ len, cap, data }` (one header type per
+element kind: `poet_li` Int, `poet_lf` Float, `poet_ls` String).
+
+- `nums: ();` empty list, grows as needed; `nums: (a, b, c);` sized from
+  the literal.
+- `push(nums, v)` appends (amortized O(1), capacity doubling from 4).
+- `pop(nums)` removes and returns the last element (empty list -> runtime
+  error).
+- `insert(nums, i, v)` inserts at index i (0..len; else runtime error).
+- `remove(nums, i)` removes and returns element i (bounds-checked).
+- `len(nums)` is the current length (O(1) header read).
+- `a :: b;` between two lists deep-copies (independent buffers; a later
+  `push(copy, ...)` does not affect the source).
+- Assignment `nums[i] :: v` is bounds-checked.
+
+Ownership stays deterministic: buffers are malloc'd and never freed (the
+program is a short-lived gaming routine; exit frees everything), no GC,
+no destructors. Header structs are stack values; only `data` is heap.
+
+Restrictions (all compile-time errors):
+- `push`/`insert` into a `const` list, a static (`x!:`) list (fixed-size
+  array), or a list parameter (a fixed-size `(ptr, len)` view).
+- `push`/`pop`/`insert`/`remove` are impure builtins: a `pure` function
+  cannot call them (but may build a local list only outside `pure`).
+- A non-list value cannot be assigned to a list variable and vice versa.
+
+A list passed to a function passes `(data, len)` - the callee sees a
+fixed-size view; mutations inside the callee are rejected at compile time.
 
 ## Dependency graph and constants
 
@@ -196,12 +229,17 @@ by every translated poem.
 
 `tests/run_tests.py`:
 
-- 7 golden programs (byte-for-byte stdout): hello, fib(56), factorial(10),
-  consts, lists/indexing, strings, classpath imports.
-- Error cases (exit 2, located diagnostic): type error, const on variable,
-  cyclic consts, impure pure-fn, duplicate declaration, undefined
-  variable/function.
-- Runtime case (exit 1): `log(1/0)` -> `division by zero`.
+- 12 golden programs (byte-for-byte stdout): hello, fib(56), fib(100),
+  factorial(10), consts, lists/indexing, strings, str(), classpath
+  imports, const-ref params, dynamic lists.
+- 14 error cases (exit 2, located diagnostic): type error, const on
+  variable, cyclic consts, impure pure-fn, duplicate declaration,
+  undefined variable/function, const-list index OOB, const-ref element
+  write, push into static/const/param lists, push in a pure function,
+  list-to-non-list assignment.
+- 5 runtime cases (exit 1): division by zero, index OOB (variable and
+  constant index), pop from empty list, remove out of bounds.
+- 2 poem front-end cases.
 
 ## Deviations from Poet.md
 
@@ -215,5 +253,9 @@ by every translated poem.
   the functional examples).
 - **Class declaration sketch in Poet.md**: not implemented; free
   functions cover the gaming-routine examples.
-- **Lists are fixed-size**: sized at declaration (or from the first
-  assignment for empty lists); no growth. Indexing is bounds-checked.
+- **`d:(a, b, ..n);` sketch**: lists are dynamic now; `()` is the empty
+  list, `(a, b, c)` an initialized one. No spread syntax.
+- **Top-level re-assignment `x: v;` twice**: legal (second is an
+  assignment), required by the poem front-end output.
+- **No free()**: dynamic list buffers are never freed explicitly; program
+  exit reclaims them. This keeps the no-GC, no-destructor model.

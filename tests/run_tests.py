@@ -30,6 +30,7 @@ GOLDEN = [
     ('strtest.poet', '42 items\nrate=2.5\nok=true\n1764 squares\n', ''),
     ('imports.poet', '81\n', 'lib'),
     ('constref.poet', '10\n', ''),
+    ('dynlist.poet', '0\n5\n10\n50\n15\n6\n50\n5\n20\n4\n95\n999\n10\n', ''),
 ]
 
 ERROR_CASES = [
@@ -41,14 +42,24 @@ ERROR_CASES = [
     ('x: 1;\nconst x: 2;\n', "'x' is already declared"),
     ('log(nothing);\n', "variable 'nothing' is undefined"),
     ('log(missing(1));\n', "function 'missing' is undefined"),
-    ('nums: (10, 20, 30);\nlog(nums[5]);\n', 'index 5 out of bounds for list of length 3'),
+    ('const nums: (10, 20, 30);\nlog(nums[5]);\n', 'index 5 out of bounds for list of length 3'),
     ('sumall: const xs, n >\n  xs[0] :: 7;\n  0;\n>;\ndata: (1, 2, 3, 4);\nlog(sumall(data, 4));\n',
      "cannot modify elements of const list 'xs'"),
+    ('x!: (1, 2);\npush(x, 3);\n', "cannot push into a static (x!:) list 'x'"),
+    ('const c: (1, 2);\npush(c, 3);\n', "cannot push into a const list 'c'"),
+    ('f: xs >\n  push(xs, 1);\n  0;\n>;\nd: (1, 2);\nlog(f(d));\n',
+     "cannot push into list parameter 'xs'"),
+    ('pure bad: x >\n  s: ();\n  push(s, 1);\n  s;\n>;\n',
+     "declared pure but it calls the non-pure builtin push()"),
+    ('a: 1;\nb: (1, 2);\na :: b;\n', "cannot assign a list to 'a'"),
 ]
 
 RUNTIME_CASES = [
     ('log(1/0);\n', 'division by zero', 1),
     ('nums: (10, 20, 30);\ni: 5;\nlog(nums[i]);\n', 'index 5 out of bounds', 1),
+    ('nums: (10, 20, 30);\nlog(nums[5]);\n', 'index 5 out of bounds', 1),
+    ('nums: ();\npop(nums);\n', 'pop from an empty list', 1),
+    ('nums: ();\nremove(nums, 0);\n', 'index 0 out of bounds', 1),
 ]
 
 POEM_CASES = [

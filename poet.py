@@ -863,7 +863,8 @@ class FuncInfo:
 
 
 BUILTINS_PURE = {'len', 'range', 'str'}
-BUILTINS_ALL = {'log', 'len', 'range'}
+BUILTINS_MUTATORS = {'push', 'pop', 'insert', 'remove'}
+BUILTINS_ALL = {'log', 'len', 'range', 'str'} | BUILTINS_MUTATORS
 
 
 class Analyzer:
@@ -875,6 +876,7 @@ class Analyzer:
         self.functions = {}       # name -> FuncInfo
         self.const_values = {}
         self.top_reassigns = []
+        self.current_fn = None
 
     # -- imports --
     def resolve_imports(self, program, visited, import_stack):
@@ -960,14 +962,15 @@ class Analyzer:
                 node._list_len = 0
                 top_scope.declare_var(name, ANY, node)
 
+        # constants: graph, consistency, evaluation (before statements and
+        # bodies, so statement checks see const values and list lengths)
+        self._analyze_consts()
+
         # top-level statements
         for node in program:
             if isinstance(node, (ConstDecl, VarDecl, FuncDecl, ImportStmt)):
                 continue
             self.type_check_statement(node, top_scope)
-
-        # constants: graph, consistency, evaluation (before bodies, so bodies see _cty)
-        self._analyze_consts()
 
         # functions: collect call sites, infer param types, check bodies
         self._infer_and_check_functions(top_scope)
@@ -1181,6 +1184,14 @@ class Analyzer:
                 self._retype_calls_expr(it, scope)
 
     def _check_function_body(self, fn, scope):
+        prev_fn = self.current_fn
+        self.current_fn = fn
+        try:
+            return self._check_function_body_inner(fn, scope)
+        finally:
+            self.current_fn = prev_fn
+
+    def _check_function_body_inner(self, fn, scope):
         explicit_ret = None
         last_ty = None
         last_is_expr = False
@@ -1291,18 +1302,23 @@ class Analyzer:
     def type_check_expr(self, node, scope):
         t = self._type_check_expr_inner(node, scope)
         node._ty = t
+        self._fold_const_value(node)
+        return t
+
+    def _fold_const_value(self, node):
         if isinstance(node, IntLit):
             node._const_value = node.value
-        elif isinstance(node, Unary) and node.op == '-' and                 isinstance(node.operand, IntLit):
+        elif isinstance(node, Unary) and node.op == '-' and \
+                isinstance(node.operand, IntLit):
             node._const_value = -node.operand.value
-        elif isinstance(node, Binary) and node.op in ('+', '-', '*') and                 isinstance(node.left, IntLit) and isinstance(node.right, IntLit):
+        elif isinstance(node, Binary) and node.op in ('+', '-', '*') and \
+                isinstance(node.left, IntLit) and isinstance(node.right, IntLit):
             if node.op == '+':
                 node._const_value = node.left.value + node.right.value
             elif node.op == '-':
                 node._const_value = node.left.value - node.right.value
             else:
                 node._const_value = node.left.value * node.right.value
-        return t
 
     def _type_check_expr_inner(self, node, scope):
         if isinstance(node, IntLit):
@@ -1355,7 +1371,8 @@ class Analyzer:
                     it = self.type_check_expr(node.left.index, scope)
                     if isinstance(node.left.base, Name):
                         cinfo = scope.lookup_var(node.left.base.name)
-                        if cinfo is not None and getattr(cinfo, 'const', False):
+                        if node.left.base.name in self.consts or \
+                                (cinfo is not None and getattr(cinfo, 'const', False)):
                             raise PoetError(
                                 f"cannot modify elements of const list '{node.left.base.name}'",
                                 node.line, node.col, 'semantic')
@@ -1380,22 +1397,22 @@ class Analyzer:
                     raise PoetError(f"variable '{node.left.name}' is undefined",
                                     node.line, node.col, 'semantic')
                 if info.ty.kind == 'List' or right.kind == 'List':
-                    lt = info.ty
-                    rt = right
-                    lt_len = self._list_len_of(node.left.name, lt)
-                    rt_len = self._list_len_of_expr(node.right, rt)
-                    if lt_len is not None and rt_len is not None and lt_len != rt_len:
-                        raise PoetError(f'cannot assign a list of length {rt_len} to '
-                                        f"'{node.left.name}' (length {lt_len})",
+                    if right.kind == 'List' and info.ty.kind != 'List':
+                        raise PoetError(f"cannot assign a list to '{node.left.name}'; "
+                                        'declare it as a list first',
                                         node.line, node.col, 'semantic')
-                    if lt_len == 0 and rt_len is not None:
-                        # lazy sizing of an empty-list variable
-                        decl = self.top_vars.get(node.left.name) or (
-                            scope.lookup_var(node.left.name).node if scope.lookup_var(node.left.name) else None)
-                        if decl is not None:
-                            decl._list_len = rt_len
-                            decl._lazy_sized = True
-                    info.ty = right if right.kind == 'List' else info.ty
+                    if info.ty.kind == 'List' and right.kind != 'List':
+                        raise PoetError(f"cannot assign {right} to list '{node.left.name}'",
+                                        node.line, node.col, 'semantic')
+                    if right.kind == 'List':
+                        if info.ty.element is not None and info.ty.element.kind == 'Any' \
+                                and right.element is not None and right.element.kind != 'Any':
+                            # refine an empty-list variable's element type
+                            info.ty = Ty('List', right.element)
+                            if info.node is not None:
+                                info.node._ty = info.ty
+                        else:
+                            info.ty = right
                     return info.ty
                 if info.ty.kind == 'Void':
                     raise PoetError(f"cannot assign to Void variable '{node.left.name}'",
@@ -1468,13 +1485,22 @@ class Analyzer:
                 raise PoetError(f'index must be Int (got {it})', node.line, node.col, 'semantic')
             elem = bt.element if bt.element is not None else ANY
             if isinstance(node.base, Name):
-                info = scope.lookup_var(node.base.name)
-                if info is not None and info.node is not None:
-                    length = getattr(info.node, '_list_len', None)
-                    idx = getattr(node.index, '_const_value', None)
-                    if idx is not None and length is not None and not (0 <= idx < max(length, 1)):
-                        raise PoetError(f'index {idx} out of bounds for list of length {length}',
-                                        node.line, node.col, 'semantic')
+                # compile-time bounds check only for fixed-size lists
+                # (const lists and static 'x!:' lists); dynamic lists check at runtime
+                length = None
+                if node.base.name in self.consts:
+                    cval = getattr(self.consts[node.base.name], '_value', None)
+                    if isinstance(cval, list):
+                        length = len(cval)
+                else:
+                    info = scope.lookup_var(node.base.name)
+                    if info is not None and info.node is not None and \
+                            getattr(info.node, 'static', False):
+                        length = getattr(info.node, '_list_len', None)
+                idx = getattr(node.index, '_const_value', None)
+                if idx is not None and length is not None and not (0 <= idx < length):
+                    raise PoetError(f'index {idx} out of bounds for list of length {length}',
+                                    node.line, node.col, 'semantic')
             return elem
         if isinstance(node, Ternary):
             c = self.type_check_expr(node.cond, scope)
@@ -1520,6 +1546,65 @@ class Analyzer:
                 if not (a.is_numeric() or a.kind == 'Any') or not (b.is_numeric() or b.kind == 'Any'):
                     raise PoetError('range() expects numeric arguments', node.line, node.col, 'semantic')
                 return Ty('List', INT)
+            if node.func in BUILTINS_MUTATORS:
+                if node.func == 'push':
+                    if len(node.args) != 2:
+                        raise PoetError('push() expects exactly 2 arguments', node.line, node.col, 'semantic')
+                    lt = self.type_check_expr(node.args[0], scope)
+                    vt = self.type_check_expr(node.args[1], scope)
+                    if lt.kind != 'List':
+                        raise PoetError(f'push() target must be a list (got {lt})',
+                                        node.line, node.col, 'semantic')
+                    elem = lt.element if lt.element is not None else ANY
+                    merged = join_types(elem, vt)
+                    if merged is None:
+                        raise PoetError(f'cannot push {vt} into a list of {elem}',
+                                        node.line, node.col, 'semantic')
+                    if isinstance(node.args[0], Name):
+                        self._check_dynamic_target(node.args[0].name, 'push into', node, scope)
+                    self._refine_list_elem(node.args[0], merged, scope)
+                    return VOID
+                if node.func == 'pop':
+                    if len(node.args) != 1:
+                        raise PoetError('pop() expects exactly 1 argument', node.line, node.col, 'semantic')
+                    lt = self.type_check_expr(node.args[0], scope)
+                    if lt.kind != 'List':
+                        raise PoetError(f'pop() target must be a list (got {lt})',
+                                        node.line, node.col, 'semantic')
+                    return lt.element if lt.element is not None else ANY
+                if node.func == 'insert':
+                    if len(node.args) != 3:
+                        raise PoetError('insert() expects exactly 3 arguments', node.line, node.col, 'semantic')
+                    lt = self.type_check_expr(node.args[0], scope)
+                    it = self.type_check_expr(node.args[1], scope)
+                    vt = self.type_check_expr(node.args[2], scope)
+                    if lt.kind != 'List':
+                        raise PoetError(f'insert() target must be a list (got {lt})',
+                                        node.line, node.col, 'semantic')
+                    if not (it.is_numeric() or it.kind == 'Any'):
+                        raise PoetError(f'insert() index must be Int (got {it})',
+                                        node.line, node.col, 'semantic')
+                    elem = lt.element if lt.element is not None else ANY
+                    merged = join_types(elem, vt)
+                    if merged is None:
+                        raise PoetError(f'cannot insert {vt} into a list of {elem}',
+                                        node.line, node.col, 'semantic')
+                    if isinstance(node.args[0], Name):
+                        self._check_dynamic_target(node.args[0].name, 'insert into', node, scope)
+                    self._refine_list_elem(node.args[0], merged, scope)
+                    return VOID
+                # remove
+                if len(node.args) != 2:
+                    raise PoetError('remove() expects exactly 2 arguments', node.line, node.col, 'semantic')
+                lt = self.type_check_expr(node.args[0], scope)
+                it = self.type_check_expr(node.args[1], scope)
+                if lt.kind != 'List':
+                    raise PoetError(f'remove() target must be a list (got {lt})',
+                                    node.line, node.col, 'semantic')
+                if not (it.is_numeric() or it.kind == 'Any'):
+                    raise PoetError(f'remove() index must be Int (got {it})',
+                                    node.line, node.col, 'semantic')
+                return lt.element if lt.element is not None else ANY
             fn = self.functions.get(node.func)
             if fn is None:
                 raise PoetError(f"function '{node.func}' is undefined", node.line, node.col, 'semantic')
@@ -1544,22 +1629,31 @@ class Analyzer:
             return fn.return_ty if fn.return_ty is not None else ANY
         raise PoetError(f'unhandled expression {type(node).__name__}', node.line, node.col, 'semantic')
 
-    def _list_len_of(self, name, ty):
-        if ty is None or ty.kind != 'List':
-            return None
-        decl = self.top_vars.get(name)
-        if decl is not None:
-            return getattr(decl, '_list_len', None)
-        return None
+    def _refine_list_elem(self, arg, elem, scope):
+        """Refine a bare element (Any) list variable on first push/insert."""
+        if not isinstance(arg, Name):
+            return
+        info = scope.lookup_var(arg.name)
+        if info is None or info.ty is None or info.ty.kind != 'List':
+            return
+        if info.ty.element is not None and info.ty.element.kind == 'Any':
+            info.ty = Ty('List', elem)
+            arg._ty = info.ty
+            if info.node is not None:
+                info.node._ty = info.ty
 
-    def _list_len_of_expr(self, expr, ty):
-        if ty is None or ty.kind != 'List':
-            return None
-        if isinstance(expr, ListLit):
-            return len(expr.items)
-        if isinstance(expr, Name):
-            return self._list_len_of(expr.name, ty)
-        return None
+    def _check_dynamic_target(self, name, what, node, scope):
+        """Mutators work only on local dynamic lists."""
+        if name in self.consts:
+            raise PoetError(f'cannot {what} a const list {name!r}', node.line, node.col, 'semantic')
+        top = self.top_vars.get(name)
+        if top is not None and top.static:
+            raise PoetError(f'cannot {what} a static (x!:) list {name!r}; it is fixed-size',
+                            node.line, node.col, 'semantic')
+        if self.current_fn is not None and \
+                any(p.name == name for p in self.current_fn.params):
+            raise PoetError(f'cannot {what} list parameter {name!r} '
+                            '(parameters are a fixed-size view)', node.line, node.col, 'semantic')
 
     # -- constants --
     def _analyze_consts(self):
@@ -1682,11 +1776,13 @@ class Analyzer:
 
         def walk(node):
             if isinstance(node, Call):
-                if node.func == 'log':
-                    errors.append('it calls the non-pure builtin log()')
+                if node.func == 'log' or node.func in BUILTINS_MUTATORS:
+                    errors.append(f'it calls the non-pure builtin {node.func}()')
                 elif node.func not in BUILTINS_PURE:
                     fn2 = self.functions.get(node.func)
-                    if fn2 is not None and not fn2.pure:
+                    if fn2 is None:
+                        errors.append(f'it calls the non-pure builtin {node.func}()')
+                    elif not fn2.pure:
                         errors.append(f"it calls the non-pure function '{node.func}'")
                 for a in node.args:
                     walk(a)
@@ -1837,6 +1933,17 @@ class Analyzer:
                 raise PoetError('range() is only valid as a for-in iterable', node.line, node.col, 'semantic')
             if node.func == 'log':
                 raise PoetError('log() cannot appear in a constant', node.line, node.col, 'semantic')
+            if node.func in BUILTINS_MUTATORS:
+                raise PoetError(f'{node.func}() cannot appear in a constant',
+                                node.line, node.col, 'semantic')
+            if node.func == 'str':
+                v = self.eval_const(node.args[0], env, depth + 1)
+                if isinstance(v, bool):
+                    return 'true' if v else 'false'
+                if isinstance(v, float):
+                    s = str(v)
+                    return s if ('.' in s or 'e' in s or 'E' in s) else s + '.0'
+                return str(v)
             fn = self.functions.get(node.func)
             if fn is None:
                 raise PoetError(f"function '{node.func}' is undefined", node.line, node.col, 'semantic')
@@ -1929,6 +2036,29 @@ C_RUNTIME = r'''#include <stdio.h>
 static char poet_strbuf[POET_STRBUF_SIZE];
 static size_t poet_strbuf_len = 0;
 
+/* dynamic list header: len, capacity, data pointer */
+typedef struct { long long len; long long cap; __int128* data; } poet_li;
+typedef struct { long long len; long long cap; double* data; } poet_lf;
+typedef struct { long long len; long long cap; const char** data; } poet_ls;
+
+static void* poet_xmalloc(size_t n) {
+    void* p = malloc(n);
+    if (p == NULL) {
+        fprintf(stderr, "runtime error: out of memory\n");
+        exit(1);
+    }
+    return p;
+}
+
+static void* poet_xrealloc(void* p, size_t n) {
+    void* q = realloc(p, n);
+    if (q == NULL) {
+        fprintf(stderr, "runtime error: out of memory\n");
+        exit(1);
+    }
+    return q;
+}
+
 static char* poet_str_concat(const char* a, const char* b) {
     size_t la = strlen(a), lb = strlen(b);
     if (la + lb + 1 > POET_STRBUF_SIZE - poet_strbuf_len) {
@@ -2018,6 +2148,159 @@ static __int128 poet_at(const __int128* a, long long i, long long n) {
         exit(1);
     }
     return a[i];
+}
+
+/* --- dynamic lists --- */
+static void poet_dyn_oob(long long i, long long n) {
+    fprintf(stderr, "runtime error: index %lld out of bounds (length %lld)\n", i, n);
+    exit(1);
+}
+
+static void poet_ensure_cap_i(poet_li* l, long long want) {
+    if (l->cap >= want) return;
+    long long cap = l->cap ? l->cap : 4;
+    while (cap < want) cap *= 2;
+    l->data = poet_xrealloc(l->data, (size_t)cap * sizeof(__int128));
+    l->cap = cap;
+}
+static void poet_push_i(poet_li* l, __int128 v) {
+    poet_ensure_cap_i(l, l->len + 1);
+    l->data[l->len++] = v;
+}
+static __int128 poet_pop_i(poet_li* l) {
+    if (l->len == 0) {
+        fprintf(stderr, "runtime error: pop from an empty list\n");
+        exit(1);
+    }
+    return l->data[--l->len];
+}
+static void poet_insert_i(poet_li* l, long long i, __int128 v) {
+    if (i < 0 || i > l->len) poet_dyn_oob(i, l->len);
+    poet_ensure_cap_i(l, l->len + 1);
+    memmove(l->data + i + 1, l->data + i, (size_t)(l->len - i) * sizeof(__int128));
+    l->data[i] = v;
+    l->len++;
+}
+static __int128 poet_remove_i(poet_li* l, long long i) {
+    if (i < 0 || i >= l->len) poet_dyn_oob(i, l->len);
+    __int128 v = l->data[i];
+    memmove(l->data + i, l->data + i + 1, (size_t)(l->len - i - 1) * sizeof(__int128));
+    l->len--;
+    return v;
+}
+static void poet_dyn_set_i(poet_li* l, long long i, __int128 v) {
+    if (i < 0 || i >= l->len) poet_dyn_oob(i, l->len);
+    l->data[i] = v;
+}
+static __int128 poet_dyn_get_i(const poet_li* l, long long i) {
+    if (i < 0 || i >= l->len) poet_dyn_oob(i, l->len);
+    return l->data[i];
+}
+static poet_li poet_copy_i(const poet_li* src) {
+    poet_li d;
+    d.len = src->len;
+    d.cap = src->len > 0 ? src->len : 4;
+    d.data = poet_xmalloc((size_t)d.cap * sizeof(__int128));
+    if (src->len > 0) memcpy(d.data, src->data, (size_t)src->len * sizeof(__int128));
+    return d;
+}
+
+static void poet_ensure_cap_f(poet_lf* l, long long want) {
+    if (l->cap >= want) return;
+    long long cap = l->cap ? l->cap : 4;
+    while (cap < want) cap *= 2;
+    l->data = poet_xrealloc(l->data, (size_t)cap * sizeof(double));
+    l->cap = cap;
+}
+static void poet_push_f(poet_lf* l, double v) {
+    poet_ensure_cap_f(l, l->len + 1);
+    l->data[l->len++] = v;
+}
+static double poet_pop_f(poet_lf* l) {
+    if (l->len == 0) {
+        fprintf(stderr, "runtime error: pop from an empty list\n");
+        exit(1);
+    }
+    return l->data[--l->len];
+}
+static void poet_insert_f(poet_lf* l, long long i, double v) {
+    if (i < 0 || i > l->len) poet_dyn_oob(i, l->len);
+    poet_ensure_cap_f(l, l->len + 1);
+    memmove(l->data + i + 1, l->data + i, (size_t)(l->len - i) * sizeof(double));
+    l->data[i] = v;
+    l->len++;
+}
+static double poet_remove_f(poet_lf* l, long long i) {
+    if (i < 0 || i >= l->len) poet_dyn_oob(i, l->len);
+    double v = l->data[i];
+    memmove(l->data + i, l->data + i + 1, (size_t)(l->len - i - 1) * sizeof(double));
+    l->len--;
+    return v;
+}
+static void poet_dyn_set_f(poet_lf* l, long long i, double v) {
+    if (i < 0 || i >= l->len) poet_dyn_oob(i, l->len);
+    l->data[i] = v;
+}
+static double poet_dyn_get_f(const poet_lf* l, long long i) {
+    if (i < 0 || i >= l->len) poet_dyn_oob(i, l->len);
+    return l->data[i];
+}
+static poet_lf poet_copy_f(const poet_lf* src) {
+    poet_lf d;
+    d.len = src->len;
+    d.cap = src->len > 0 ? src->len : 4;
+    d.data = poet_xmalloc((size_t)d.cap * sizeof(double));
+    if (src->len > 0) memcpy(d.data, src->data, (size_t)src->len * sizeof(double));
+    return d;
+}
+
+static void poet_ensure_cap_s(poet_ls* l, long long want) {
+    if (l->cap >= want) return;
+    long long cap = l->cap ? l->cap : 4;
+    while (cap < want) cap *= 2;
+    l->data = poet_xrealloc(l->data, (size_t)cap * sizeof(char*));
+    l->cap = cap;
+}
+static void poet_push_s(poet_ls* l, const char* v) {
+    poet_ensure_cap_s(l, l->len + 1);
+    l->data[l->len++] = v;
+}
+static const char* poet_pop_s(poet_ls* l) {
+    if (l->len == 0) {
+        fprintf(stderr, "runtime error: pop from an empty list\n");
+        exit(1);
+    }
+    return l->data[--l->len];
+}
+static void poet_insert_s(poet_ls* l, long long i, const char* v) {
+    if (i < 0 || i > l->len) poet_dyn_oob(i, l->len);
+    poet_ensure_cap_s(l, l->len + 1);
+    memmove(l->data + i + 1, l->data + i, (size_t)(l->len - i) * sizeof(char*));
+    l->data[i] = v;
+    l->len++;
+}
+static const char* poet_remove_s(poet_ls* l, long long i) {
+    if (i < 0 || i >= l->len) poet_dyn_oob(i, l->len);
+    const char* v = l->data[i];
+    memmove(l->data + i, l->data + i + 1, (size_t)(l->len - i - 1) * sizeof(char*));
+    l->len--;
+    return v;
+}
+static void poet_dyn_set_s(poet_ls* l, long long i, const char* v) {
+    if (i < 0 || i >= l->len) poet_dyn_oob(i, l->len);
+    l->data[i] = v;
+}
+static const char* poet_dyn_get_s(const poet_ls* l, long long i) {
+    if (i < 0 || i >= l->len) poet_dyn_oob(i, l->len);
+    return l->data[i];
+}
+static poet_ls poet_copy_s(const poet_ls* src) {
+    poet_ls d;
+    d.len = src->len;
+    d.cap = src->len > 0 ? src->len : 4;
+    d.data = poet_xmalloc((size_t)d.cap * sizeof(char*));
+    if (src->len > 0) memcpy(d.data, src->data, (size_t)src->len * sizeof(char*));
+    return d;
 }
 
 static void poet_log_int(long long v) { printf("%lld\n", v); }
@@ -2121,6 +2404,7 @@ class Codegen:
         self.out = []
         self.indent = 0
         self.current_function = None
+        self.temp_n = 0
 
     def _list_len_of(self, name, ty):
         if ty is None or ty.kind != 'List':
@@ -2138,6 +2422,36 @@ class Codegen:
         if isinstance(expr, Name):
             return self._list_len_of(expr.name, ty)
         return None
+
+    def _elem_suffix(self, elem_ty):
+        """C struct suffix for a list element type."""
+        k = elem_ty.kind if elem_ty is not None and elem_ty.kind != 'Any' else 'Int'
+        if k == 'Float':
+            return 'f'
+        if k == 'String':
+            return 's'
+        return 'i'
+
+    def _is_dynamic_list(self, name):
+        """True for local (non-static, non-const) lists: top-level non-static
+        vars and function locals. False for consts, static (x!:) lists,
+        fixed-size views, and function parameters."""
+        if name in self.a.consts:
+            return False
+        top = self.a.top_vars.get(name)
+        if top is not None:
+            return not top.static
+        if self.current_function is not None and \
+                any(p.name == name for p in self.current_function.params):
+            return False  # parameter: fixed-size (pointer, len) view
+        return True  # function-local -> dynamic
+
+    def _list_c_type(self, ty):
+        suffix = self._elem_suffix(ty.element)
+        return f'poet_l{suffix}'
+
+    def _list_suffix(self, ty):
+        return self._elem_suffix(ty.element)
 
     def _indexable_len(self, base):
         if isinstance(base, ListLit):
@@ -2170,6 +2484,8 @@ class Codegen:
             return 'int'
         if ty.kind == 'Void':
             return 'void'
+        if ty.kind == 'List':
+            return self._list_c_type(ty)
         return 'long long'
 
     def ty_or_default(self, node, default=INT):
@@ -2179,6 +2495,8 @@ class Codegen:
     def c_default(self, ty):
         if ty is None:
             return '0'
+        if ty.kind == 'List':
+            return '{ 0, 0, NULL }'
         if ty.kind == 'Float':
             return '0.0'
         if ty.kind == 'String':
@@ -2205,14 +2523,28 @@ class Codegen:
         ty = self.ty_or_default(node)
         prefix = 'static ' if static else ''
         if ty.kind == 'List':
-            n = getattr(node, '_list_len', 0)
-            if n == 0:
-                n = 1
-            elem = self.ty_c(ty.element) if ty.element is not None and ty.element.kind != 'Any' else 'long long'
-            if isinstance(node.value, ListLit) and node.value.items:
-                elems = ', '.join(self.expr_c(it) for it in node.value.items)
-                return f'{prefix}{elem} {name}[{n}] = {{ {elems} }};'
-            return f'{prefix}{elem} {name}[{n}] = {{ {self.c_default(ty.element)} }};'
+            if static:
+                # static (x!:) lists stay fixed-size arrays
+                n = getattr(node, '_list_len', 0)
+                if n == 0:
+                    n = 1
+                elem = self.ty_c(ty.element) if ty.element is not None and ty.element.kind != 'Any' else '__int128'
+                if isinstance(node.value, ListLit) and node.value.items:
+                    elems = ', '.join(self.expr_c(it) for it in node.value.items)
+                    return f'{prefix}{elem} {name}[{n}] = {{ {elems} }};'
+                return f'{prefix}{elem} {name}[{n}] = {{ {self.c_default(ty.element)} }};'
+            # local list: dynamic header
+            suffix = self._list_suffix(ty)
+            if isinstance(node.value, ListLit):
+                items = node.value.items
+                elems = ', '.join(self.expr_c(it) for it in items)
+                cty = self._list_c_type(ty)
+                return (f'{cty} {name} = {{ {len(items)}LL, {len(items)}LL, '
+                        f'(void*)0 }};\n'
+                        f'{{ static const __int128 __init_{name}[] = {{ {elems} }};\n'
+                        f'  {name}.data = poet_xmalloc(sizeof(__int128) * {len(items)});\n'
+                        f'  memcpy({name}.data, __init_{name}, sizeof(__init_{name})); }}')
+            return f'{self._list_c_type(ty)} {name} = {{ 0LL, 0LL, (void*)0 }};'
         return f'{prefix}{self.ty_c(ty)} {name} = {self.expr_c(node.value) if node.value is not None else self.c_default(ty)};'
 
     # -- program --
@@ -2250,18 +2582,24 @@ class Codegen:
         self.line('int main(void) {')
         self.indent = 1
 
-        # lazy empty-list vars: find first assignment source length
-        self._prepare_lazy_lists(program)
-
-        for name, node in self.a.top_vars.items():
-            if node.static:
-                continue
-            if getattr(node, '_lazy', False):
-                continue
-            self.line(self.var_decl_c(node, name))
-
         for node in program:
-            if isinstance(node, (ConstDecl, VarDecl, FuncDecl, ImportStmt)):
+            if isinstance(node, (ConstDecl, FuncDecl, ImportStmt)):
+                continue
+            if isinstance(node, VarDecl):
+                if node.static:
+                    continue  # emitted at file scope
+                if getattr(node, '_is_assign', False):
+                    self.emit_statement(node)
+                    continue
+                ty = getattr(node, '_ty', None)
+                if ty is not None and ty.kind == 'List' and isinstance(node.value, Name) and \
+                        getattr(node.value, '_ty', None) is not None and \
+                        getattr(node.value, '_ty').kind == 'List':
+                    sfx = self._list_suffix(ty)
+                    self.line(f'poet_l{sfx} {node.name} = '
+                              f'poet_copy_{sfx}(&{node.value.name});')
+                    continue
+                self.line(self.var_decl_c(node, node.name))
                 continue
             self.emit_statement(node)
 
@@ -2274,14 +2612,8 @@ class Codegen:
         return '\n'.join(self.out) + '\n'
 
     def _prepare_lazy_lists(self, program):
-        """Empty-list top-level vars get their size from the first assignment."""
-        for name, node in self.a.top_vars.items():
-            if node.static or getattr(node, '_list_len', 0) != 0:
-                continue
-            src_len = self._find_first_list_assign(program, name)
-            if src_len is not None:
-                node._lazy = True
-                node._list_len = src_len
+        """Kept for compatibility; dynamic lists need no lazy sizing."""
+        return
 
     def _find_first_list_assign(self, program, name):
         for node in program:
@@ -2373,6 +2705,13 @@ class Codegen:
             # fresh declaration
             ty = self.ty_or_default(node)
             if ty.kind == 'List':
+                if isinstance(node.value, Name) and \
+                        getattr(node.value, '_ty', None) is not None and \
+                        getattr(node.value, '_ty').kind == 'List':
+                    sfx = self._list_suffix(ty)
+                    self.line(f'poet_l{sfx} {node.name} = '
+                              f'poet_copy_{sfx}(&{node.value.name});')
+                    return
                 self.line(self.var_decl_c(node, node.name))
                 return
             init = self.expr_c(node.value) if node.value is not None else self.c_default(ty)
@@ -2418,7 +2757,12 @@ class Codegen:
                 base = expr.left.base
                 idx = self.expr_c(expr.left.index)
                 if isinstance(base, Name):
-                    self.line(f'{base.name}[{idx}] = {self.expr_c(expr.right)};')
+                    bt = getattr(base, '_ty', None)
+                    if bt is not None and bt.kind == 'List' and self._is_dynamic_list(base.name):
+                        sfx = self._list_suffix(bt)
+                        self.line(f'poet_dyn_set_{sfx}(&{base.name}, {idx}, {self.expr_c(expr.right)});')
+                    else:
+                        self.line(f'{base.name}[{idx}] = {self.expr_c(expr.right)};')
                 else:
                     raise PoetError('element assignment target must be a list variable',
                                     node.line, node.col, 'semantic')
@@ -2429,37 +2773,39 @@ class Codegen:
             if isinstance(expr, Call) and expr.func == 'log':
                 self.emit_log(expr)
                 return
+            if isinstance(expr, Call) and expr.func in ('push', 'insert'):
+                a0 = self.expr_c(expr.args[0])
+                lt = getattr(expr.args[0], '_ty')
+                sfx = self._list_suffix(lt)
+                if expr.func == 'push':
+                    self.line(f'poet_push_{sfx}(&{a0}, {self.expr_c(expr.args[1])});')
+                else:
+                    self.line(f'poet_insert_{sfx}(&{a0}, {self.expr_c(expr.args[1])}, '
+                              f'{self.expr_c(expr.args[2])});')
+                return
             self.line(f'{self.expr_c(expr)};')
             return
         raise PoetError(f'unhandled statement {type(node).__name__}', node.line, node.col, 'semantic')
 
     def emit_assign_stmt(self, name, value):
-        info_len = self._target_list_info(name)
-        if info_len is not None:
-            target, length = info_len
-            elem = self.ty_c(target.element) if target.element is not None and target.element.kind != 'Any' else 'long long'
-            if getattr(self.a.top_vars.get(name), '_lazy', False) or \
-                    (name in self.a.top_vars and getattr(self.a.top_vars[name], '_list_len', 0) == 0 and length):
-                # first sizing of an empty-list variable: declare it here
-                self.line(f'{elem} {name}[{length}];')
+        target = self._target_list_info(name)
+        if target is not None:
+            ty = target
+            if self._is_dynamic_list(name):
+                sfx = self._list_suffix(ty)
+                self.line(f'{name} = poet_copy_{sfx}(&{self.expr_c(value)});')
+            else:
                 self.line(f'memcpy({name}, {self.expr_c(value)}, sizeof({self.expr_c(value)}));')
-                return
-            rt = getattr(value, '_ty', None)
-            rl = self._list_len_of_expr(value, rt) if rt is not None and rt.kind == 'List' else None
-            if rl is not None and rl != length:
-                raise PoetError(f'cannot assign a list of length {rl} to {name!r} (length {length})',
-                                0, 0, 'semantic')
-            self.line(f'memcpy({name}, {self.expr_c(value)}, sizeof({self.expr_c(value)}));')
             return
         self.line(f'{name} = {self.expr_c(value)};')
 
     def _target_list_info(self, name):
-        """Returns (Ty, length) when the assignment target is a list variable."""
+        """Returns Ty when the assignment target is a list variable."""
         node = self.a.top_vars.get(name)
         if node is not None:
             ty = getattr(node, '_ty', None)
             if ty is not None and ty.kind == 'List':
-                return ty, getattr(node, '_list_len', 0)
+                return ty
         return None
 
     def emit_log(self, call):
@@ -2501,6 +2847,17 @@ class Codegen:
             self.line('}')
             return
         if isinstance(it, Name):
+            elem_ty = t.element if t.element is not None else INT
+            elem = self.ty_c(elem_ty) if elem_ty.kind != 'Any' else '__int128'
+            if self._is_dynamic_list(it.name):
+                sfx = self._list_suffix(t)
+                self.line(f'for (long long __i = 0; __i < {it.name}.len; ++__i) {{')
+                self.indent += 1
+                self.line(f'{elem} {node.var} = poet_dyn_get_{sfx}(&{it.name}, __i);')
+                self.emit_block(node.body)
+                self.indent -= 1
+                self.line('}')
+                return
             length = self._list_len_of(it.name, t)
             if length is None:
                 # function parameter lists carry a runtime length (name_len)
@@ -2508,8 +2865,6 @@ class Codegen:
                 if self.current_function is not None:
                     is_param = any(p.name == it.name for p in self.current_function.params)
                 if is_param:
-                    elem_ty = t.element if t.element is not None else INT
-                    elem = self.ty_c(elem_ty) if elem_ty.kind != 'Any' else '__int128'
                     self.line(f'for (long long __i = 0; __i < {it.name}_len; ++__i) {{')
                     self.indent += 1
                     self.line(f'{elem} {node.var} = {it.name}[__i];')
@@ -2559,6 +2914,11 @@ class Codegen:
         if isinstance(node, Index):
             base = self.expr_c(node.base)
             idx = self.expr_c(node.index)
+            if isinstance(node.base, Name):
+                bt = getattr(node.base, '_ty', None)
+                if bt is not None and bt.kind == 'List' and self._is_dynamic_list(node.base.name):
+                    sfx = self._list_suffix(bt)
+                    return f'poet_dyn_get_{sfx}(&{base}, {idx})'
             length = self._indexable_len(node.base)
             if length is not None:
                 return f'poet_at({base}, {idx}, {length}LL)'
@@ -2602,10 +2962,32 @@ class Codegen:
                 if isinstance(arg, ListLit):
                     return f'{len(arg.items)}LL'
                 if isinstance(arg, Name):
+                    if t is not None and t.kind == 'List' and self._is_dynamic_list(arg.name):
+                        return f'{arg.name}.len'
                     length = self._list_len_of(arg.name, t)
                     if length is not None:
                         return f'{length}LL'
+                    # param or unknown: header len
+                    if t is not None and t.kind == 'List':
+                        return f'({arg.name}_len)'
                 return f'(long long)(sizeof({args[0]}) / sizeof({args[0]}[0]))'
+            if node.func in BUILTINS_MUTATORS:
+                if node.func == 'push':
+                    lt = getattr(node.args[0], '_ty')
+                    sfx = self._list_suffix(lt)
+                    return f'(poet_push_{sfx}(&{args[0]}, {args[1]}), (__int128)0)'
+                if node.func == 'pop':
+                    lt = getattr(node.args[0], '_ty')
+                    sfx = self._list_suffix(lt)
+                    return f'poet_pop_{sfx}(&{args[0]})'
+                if node.func == 'insert':
+                    lt = getattr(node.args[0], '_ty')
+                    sfx = self._list_suffix(lt)
+                    return f'(poet_insert_{sfx}(&{args[0]}, {args[1]}, {args[2]}), (__int128)0)'
+                # remove
+                lt = getattr(node.args[0], '_ty')
+                sfx = self._list_suffix(lt)
+                return f'poet_remove_{sfx}(&{args[0]}, {args[1]})'
             if node.func == 'str':
                 arg = node.args[0]
                 t = getattr(arg, '_ty', None) or INT
@@ -2620,22 +3002,46 @@ class Codegen:
             if node.func == 'range':
                 raise PoetError('range() is only valid as a for-in iterable',
                                 node.line, node.col, 'semantic')
-            # list arguments expand to (array, length) parameter pair
+            # list arguments expand to (pointer, length) parameter pair
             fn = self.a.functions.get(node.func)
             parts = []
             if fn is not None:
-                for a_node, a_c in zip(node.args, args):
+                for i, (a_node, a_c) in enumerate(zip(node.args, args)):
                     at = getattr(a_node, '_ty', None)
                     if at is not None and at.kind == 'List':
-                        parts.append(a_c)
-                        length = self._list_len_of_expr(a_node, at)
-                        if length is None:
-                            length = getattr(a_node, '_list_len', None)
-                        parts.append(f'{length}LL' if length is not None else '0LL')
+                        p_ty = fn.param_types[i] if i < len(fn.param_types) else None
+                        if isinstance(a_node, ListLit):
+                            # literal: build a local temp header
+                            tmp = self._listlit_temp(a_node, at)
+                            parts.append(f'{tmp}.data')
+                            parts.append(f'{tmp}.len')
+                        elif isinstance(a_node, Name) and p_ty is not None and \
+                                p_ty.kind == 'List' and self._is_dynamic_list(a_node.name):
+                            parts.append(f'{a_node.name}.data')
+                            parts.append(f'{a_node.name}.len')
+                        elif isinstance(a_node, Name):
+                            length = self._list_len_of_expr(a_node, at)
+                            parts.append(a_c)
+                            parts.append(f'{length}LL' if length is not None else f'{a_node.name}_len')
+                        else:
+                            parts.append(a_c)
+                            parts.append('0LL')
                     else:
                         parts.append(a_c)
                 return f'{node.func}({", ".join(parts)})'
             return f'{node.func}({", ".join(args)})'
+
+    def _listlit_temp(self, lit, ty):
+        """Emit a temp header for a list literal argument; returns the temp name."""
+        suffix = self._list_suffix(ty)
+        self.temp_n += 1
+        tmp = f'__lit{self.temp_n}'
+        elems = ', '.join(self.expr_c(it) for it in lit.items)
+        self.out.insert(len(self.out) - 0, f'    poet_l{suffix} {tmp} = '
+                        f'{{ {len(lit.items)}LL, {len(lit.items)}LL, (void*)0 }};')
+        self.out.append(f'    static const __int128 __litdata{self.temp_n}[] = {{ {elems} }};')
+        self.out.append(f'    {tmp}.data = (__int128*)__litdata{self.temp_n};')
+        return tmp
         raise PoetError(f'unhandled expression {type(node).__name__}', node.line, node.col, 'semantic')
 
 

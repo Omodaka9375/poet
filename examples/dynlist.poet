@@ -1,0 +1,28 @@
+nums: ();
+log(len(nums));
+push(nums, 10);
+push(nums, 20);
+push(nums, 30);
+push(nums, 40);
+push(nums, 50);
+log(len(nums));
+log(nums[0]);
+log(nums[4]);
+insert(nums, 1, 15);
+log(nums[1]);
+log(len(nums));
+v: pop(nums);
+log(v);
+log(len(nums));
+r: remove(nums, 2);
+log(r);
+log(len(nums));
+total: 0;
+for: n in nums >
+  total :: total + n;
+>;
+log(total);
+copy: nums;
+push(copy, 999);
+log(copy[4]);
+log(copy[0]);
