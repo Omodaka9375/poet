@@ -1318,9 +1318,16 @@ class Analyzer:
         # bodies, so statement checks see const values and list lengths)
         self._analyze_consts()
 
-        # top-level statements
+        # top-level statements. A reassignment (a second 'x: v;' appearance
+        # of an existing var) goes through the normal assignment check, so a
+        # type-mismatched value is caught now instead of reaching codegen as
+        # invalid C (or, for Int/Float, silently truncating).
         for node in program:
-            if isinstance(node, (ConstDecl, VarDecl, FuncDecl, ImportStmt)):
+            if isinstance(node, VarDecl):
+                if getattr(node, '_is_assign', False):
+                    self.type_check_statement(node, top_scope)
+                continue
+            if isinstance(node, (ConstDecl, FuncDecl, ImportStmt)):
                 continue
             self.type_check_statement(node, top_scope)
 
@@ -1679,6 +1686,12 @@ class Analyzer:
                 existing.ty = merged
                 node._ty = merged
                 node._is_assign = True
+                # The declared C type of a variable is the joined type of
+                # every assignment to it (Int -> Float widens to double);
+                # keeping the old type would silently truncate the value.
+                dnode = getattr(existing, 'node', None)
+                if isinstance(dnode, VarDecl) and merged is not None:
+                    dnode._ty = merged
                 if isinstance(node.value, ListLit):
                     node._list_len = len(node.value.items)
                 return merged
@@ -1970,6 +1983,10 @@ class Analyzer:
                     raise PoetError(f"cannot assign {right} to {info.ty} (variable '{node.left.name}')",
                                     node.line, node.col, 'semantic')
                 info.ty = merged
+                # widen the declaration's C type too (Int -> Float) so the
+                # emitted variable can hold the joined value.
+                if isinstance(info.node, VarDecl):
+                    info.node._ty = merged
                 return merged
             if op == '+':
                 if left.kind == 'String' and right.kind == 'String':

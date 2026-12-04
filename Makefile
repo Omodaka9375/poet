@@ -35,6 +35,7 @@ verify:
 	$(PYTHON) tests/run_tests.py
 	$(PYTHON) tools/check_codes.py
 	$(PYTHON) tests/diag_cases.py
+	$(PYTHON) tests/assign_cases.py
 	$(PYTHON) tests/fmt_test.py
 	$(PYTHON) tests/lsp_test.py
 

@@ -407,9 +407,12 @@ before a bad binary is produced:
   later `x: (1, 2, 3);` reassigns it the same way). Statics (`x!:`) and
   `const` are emitted as constants with no per-run init. `examples/globals.poet`
   is the regression test.
-- **Assigning a non-list to a list variable.** `x: (5);` after `x: (1, 2);`
-  is a type error the analyzer should catch but does not yet, so it reaches
-  codegen and fails at clang instead of with a clean `[Pnnnn]`.
+- **Assigning a non-list to a list variable** (and the reverse) is a clean
+  `[Pnnnn]`: `x: (5);` after `x: (1, 2);` raises P0507 (P0400 via the
+  redeclaration form), never broken C. Numeric widening is legal and the C
+  declaration widens with it, so `x: 5; x: 1.5;` yields a double (`1.5`, not
+  a truncated `1`). `tests/assign_cases.py` is the conformance suite for all
+  four assignment shapes (`x: v;`, `x :: v;`, local and top-level).
 - **`default`, `int`, `double`, `switch`, ... as identifiers.** These collide
   with **C** keywords and are escaped to `poet_<name>` everywhere the value
   is emitted (function names, variables, parameters, struct fields, statics,
@@ -533,6 +536,10 @@ programs) and `make bench`.
 - **`d:(a, b, ..n);` sketch**: lists are dynamic now; `()` is the empty
   list, `(a, b, c)` an initialized one. No spread syntax.
 - **Top-level re-assignment `x: v;` twice**: legal (second is an
-  assignment), required by the poem front-end output.
+  assignment), required by the poem front-end output. Both `x: v;` and the
+  `x :: v;` operator assign with the same type rule: the joined type of all
+  values assigned to the variable is its declared type, numeric widening is
+  allowed (`Int` -> `Float` makes the C variable a `double`), and any other
+  kind change is a clean `[Pnnnn]` rather than broken C.
 - **No free()**: dynamic list buffers are never freed explicitly; program
   exit reclaims them. This keeps the no-GC, no-destructor model.
