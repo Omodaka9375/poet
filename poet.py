@@ -15,12 +15,65 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 
+from diagnostics import lookup as _lookup_code
 
 # ---------------------------------------------------------------------------
 # errors
 # ---------------------------------------------------------------------------
 
+_CURRENT_SOURCE = {'file': None, 'lines': None}
+_FILE_CACHE = {}
+
+
+def set_current_source(path, text):
+    """Remember the main source so diagnostics can quote the offending line."""
+    _CURRENT_SOURCE['file'] = os.path.abspath(path)
+    _CURRENT_SOURCE['lines'] = text.splitlines()
+
+
+def _source_lines(path):
+    if path is None:
+        return _CURRENT_SOURCE['lines']
+    ap = os.path.abspath(path)
+    if ap == _CURRENT_SOURCE['file']:
+        return _CURRENT_SOURCE['lines']
+    lines = _FILE_CACHE.get(ap)
+    if lines is None:
+        try:
+            with open(path, 'r', encoding='utf-8') as fh:
+                lines = fh.read().splitlines()
+        except OSError:
+            lines = None
+        _FILE_CACHE[ap] = lines
+    return lines
+
+
+def source_snippet(path, line, col, width=76):
+    """Quote the source line the error points at, with a caret. None if unknown."""
+    if not line or line < 1:
+        return None
+    lines = _source_lines(path)
+    if not lines or line > len(lines):
+        return None
+    text = lines[line - 1]
+    if len(text) > width:
+        left = max(0, (col or 1) - width // 2)
+        text = text[left:left + width]
+        if left:
+            text = '...' + text
+    marker = f'{line:>4} | '
+    pad = ' ' * len(marker)
+    out = [marker + text]
+    if col and col >= 1:
+        caret = max(1, col) - 1
+        ruler = pad + ' ' * min(caret, max(0, len(text) - 1)) + '^'
+        out.append(ruler)
+    return out
+
+
 class PoetError(Exception):
+    """A compile-time diagnostic carrying a stable `Pnnnn` code (see diagnostics.py)."""
+
     def __init__(self, message, file=None, line=None, col=None, kind='semantic'):
         super().__init__(message)
         # tolerate (message, line, col, kind) call style: ints mean line/col
@@ -31,6 +84,7 @@ class PoetError(Exception):
         self.line = line
         self.col = col
         self.kind = kind
+        self.code, self.hint = _lookup_code(message, kind)
 
     def __str__(self):
         loc = ''
@@ -40,10 +94,15 @@ class PoetError(Exception):
                 loc += f':{self.line}'
                 if self.col is not None:
                     loc += f':{self.col}'
-        prefix = f'error[{self.kind}]: '
-        if loc:
-            return prefix + loc + ': ' + self.message
-        return prefix + self.message
+        head = (loc + ': ') if loc else ''
+        parts = [f'{head}error: [{self.code}] {self.message}']
+        if self.hint:
+            parts.append('  note: ' + self.hint)
+        snippet = source_snippet(self.file, self.line, self.col)
+        if snippet:
+            parts.extend(snippet)
+        return '\n'.join(parts)
+
 
 
 # ---------------------------------------------------------------------------
@@ -786,8 +845,30 @@ class Parser:
     def parse_expression(self, stop_gt=False):
         return self.parse_assignment(stop_gt=stop_gt)
 
-    def parse_assignment(self, stop_gt=False):
+    def parse_logical_or(self, stop_gt=False):
+        left = self.parse_logical_and(stop_gt=stop_gt)
+        while self.check('OROR'):
+            tok = self.next()
+            node = Binary(tok.line, tok.col)
+            node.op = '||'
+            node.left = left
+            node.right = self.parse_logical_and(stop_gt=stop_gt)
+            left = node
+        return left
+
+    def parse_logical_and(self, stop_gt=False):
         left = self.parse_comparison(stop_gt=stop_gt)
+        while self.check('ANDAND'):
+            tok = self.next()
+            node = Binary(tok.line, tok.col)
+            node.op = '&&'
+            node.left = left
+            node.right = self.parse_comparison(stop_gt=stop_gt)
+            left = node
+        return left
+
+    def parse_assignment(self, stop_gt=False):
+        left = self.parse_logical_or(stop_gt=stop_gt)
         if self.check('COLONCOLON'):
             self.next()
             right = self.parse_assignment()
@@ -1248,6 +1329,9 @@ class Analyzer:
 
         # purity
         self._check_purity()
+
+        # void values (needs the final return types)
+        self._check_void_values()
         return program
 
     # -- call-site collection and function checking --
@@ -1455,12 +1539,16 @@ class Analyzer:
 
         # re-type user calls now that every return type is known
         self._retype_calls_stmt_all(self.program, top_scope)
-        # propagate re-typed initializers to their variables
+        # propagate re-typed initializers to their variables. Join, do not
+        # overwrite: an empty-list initializer re-types as List<Any> and must
+        # not erase the element type already refined by push/insert (an empty
+        # list declared then pushed to emitted the wrong C header type).
         for node in self.program:
             if isinstance(node, VarDecl) and node.value is not None:
                 vt = getattr(node.value, '_ty', None)
                 if vt is not None and vt.kind != 'Any':
-                    node._ty = vt
+                    merged = join_types(node._ty, vt) if node._ty is not None else vt
+                    node._ty = merged if merged is not None else vt
 
     def _retype_calls_stmt_all(self, statements, scope):
         for st in statements:
@@ -1772,6 +1860,9 @@ class Analyzer:
             merged = None
             for it in node.items:
                 t = self.type_check_expr(it, scope)
+                if t.kind == 'List':
+                    raise PoetError('nested list literals are not supported',
+                                    it.line, it.col, 'semantic')
                 merged = t if merged is None else join_types(merged, t)
             if merged is None:
                 raise PoetError('elements of a list literal must have compatible types',
@@ -2098,7 +2189,7 @@ class Analyzer:
                                         node.line, node.col, 'semantic')
                     elem = lt.element if lt.element is not None else ANY
                     merged = join_types(elem, vt)
-                    if merged is None:
+                    if merged is None or not self._element_fits(elem, vt):
                         raise PoetError(f'cannot push {vt} into a list of {elem}',
                                         node.line, node.col, 'semantic')
                     if isinstance(node.args[0], Name):
@@ -2127,7 +2218,7 @@ class Analyzer:
                                         node.line, node.col, 'semantic')
                     elem = lt.element if lt.element is not None else ANY
                     merged = join_types(elem, vt)
-                    if merged is None:
+                    if merged is None or not self._element_fits(elem, vt):
                         raise PoetError(f'cannot insert {vt} into a list of {elem}',
                                         node.line, node.col, 'semantic')
                     if isinstance(node.args[0], Name):
@@ -2267,6 +2358,23 @@ class Analyzer:
             if info.node is not None:
                 info.node._ty = info.ty
 
+    @staticmethod
+    def _element_fits(elem, vt):
+        """True if a value of type vt may be stored in a list of `elem`.
+
+        A list's element type is fixed by what is first written into it, so
+        only an Int may widen into a Float list. Anything else (Float into
+        Int, String into numbers) would silently truncate or write the wrong
+        C type, so it is a compile error rather than a coercion.
+        """
+        if elem.kind == 'Any' or vt.kind == 'Any':
+            return True
+        if elem.kind == vt.kind:
+            return True
+        if elem.kind == 'Float' and vt.kind == 'Int':
+            return True
+        return False
+
     def _check_dynamic_target(self, name, what, node, scope):
         """Mutators work only on local dynamic lists."""
         if name in self.consts:
@@ -2390,6 +2498,74 @@ class Analyzer:
             stack.extend(graph.get(d, ()))
         return seen
 
+    # -- void values --
+    #
+    # A function with no return value may only be called as a statement. This
+    # runs after the last inference pass: while bodies are checked the callee
+    # is still Any, so `x: f();` used to survive type checking and then emit
+    # `void x = f();` for clang to reject.
+
+    def _check_void_values(self):
+        self._void_stmts(self.program)
+
+    def _void_stmts(self, statements):
+        for stmt in statements:
+            if isinstance(stmt, FuncDecl):
+                self._void_stmts(stmt.body or [])
+            elif isinstance(stmt, (VarDecl, ConstDecl)):
+                self._void_value(stmt.value)
+            elif isinstance(stmt, ExprStmt):
+                # the statement itself is a value position, but a bare call may
+                # legitimately be void; only its parts must be values
+                self._void_parts(stmt.expr)
+            elif isinstance(stmt, IfStmt):
+                self._void_value(stmt.cond)
+                self._void_stmts(stmt.then_block)
+                self._void_stmts(stmt.else_block)
+            elif isinstance(stmt, WhileStmt):
+                self._void_value(stmt.cond)
+                self._void_stmts(stmt.body)
+            elif isinstance(stmt, ForStmt):
+                self._void_parts(stmt.iterable)
+                self._void_stmts(stmt.body)
+            elif isinstance(stmt, SwitchStmt):
+                self._void_value(stmt.subject)
+                for _value, block in stmt.cases:
+                    self._void_value(_value)
+                    self._void_stmts(block)
+            elif isinstance(stmt, ReturnStmt):
+                self._void_parts(stmt.value)
+
+    def _void_parts(self, node):
+        """`node` is in statement position: its own type is not a value."""
+        if node is None:
+            return
+        if isinstance(node, Call):
+            for arg in node.args:
+                self._void_value(arg)
+        elif isinstance(node, Binary):
+            self._void_value(node.right)
+            self._void_parts(node.left)
+        else:
+            self._void_value(node)
+
+    def _void_value(self, node):
+        if node is None:
+            return
+        ty = getattr(node, '_ty', None)
+        if ty is not None and ty.kind == 'Void':
+            raise PoetError('this value returns nothing; a function with no return '
+                            'value can only be called as a statement',
+                            node.line, node.col, 'semantic')
+        if isinstance(node, Node):
+            for value in vars(node).values():
+                if isinstance(value, Node):
+                    self._void_value(value)
+                elif isinstance(value, (list, tuple)):
+                    for item in value:
+                        if isinstance(item, Node):
+                            self._void_value(item)
+
     # -- purity --
     def _check_purity(self):
         for fn in self.functions.values():
@@ -2490,7 +2666,12 @@ class Analyzer:
         if isinstance(node, BoolLit):
             return node.value
         if isinstance(node, ListLit):
-            return [self.eval_const(it, env, depth + 1) for it in node.items]
+            vals = [self.eval_const(it, env, depth + 1) for it in node.items]
+            for it, v in zip(node.items, vals):
+                if isinstance(v, list):
+                    raise PoetError('nested list literals are not supported',
+                                    it.line, it.col, 'semantic')
+            return vals
         if isinstance(node, Name):
             if node.name in self.const_values:
                 return self.const_values[node.name]
@@ -2553,7 +2734,9 @@ class Analyzer:
                 arg = self.eval_const(node.args[0], env, depth + 1)
                 if isinstance(arg, list):
                     return len(arg)
-                raise PoetError('len() expects a list', node.line, node.col, 'semantic')
+                if isinstance(arg, str):
+                    return len(arg)
+                raise PoetError('len() expects a list or string', node.line, node.col, 'semantic')
             if node.func == 'range':
                 raise PoetError('range() is only valid as a for-in iterable', node.line, node.col, 'semantic')
             if node.func == 'log':
@@ -3079,6 +3262,12 @@ class Codegen:
     def _list_len_of(self, name, ty):
         if ty is None or ty.kind != 'List':
             return None
+        cnode = self.a.consts.get(name)
+        if cnode is not None:
+            v = getattr(cnode, '_value', None)
+            if isinstance(v, list):
+                return len(v)
+            return None
         decl = self.a.top_vars.get(name)
         if decl is not None:
             return getattr(decl, '_list_len', None)
@@ -3235,7 +3424,8 @@ class Codegen:
         raise PoetError('cannot emit a literal for this value', None, None, None, 'semantic')
 
     # -- declarations --
-    def var_decl_c(self, node, name, static=False):
+    def var_decl_c(self, node, raw_name, static=False):
+        name = c_name(raw_name)
         ty = self.ty_or_default(node)
         prefix = 'static ' if static else ''
         if ty.kind == 'List':
@@ -3295,7 +3485,7 @@ class Codegen:
             fields = []
             for f in decl.fields:
                 ft = self._struct_field_ctype(sname, f)
-                fields.append(f'    {ft} {f};')
+                fields.append(f'    {ft} {c_name(f)};')
             self.line(f'typedef struct {{')
             for f in fields:
                 self.line(f)
@@ -3307,14 +3497,14 @@ class Codegen:
         for name, node in self.a.consts.items():
             ty = node._cty
             if ty.kind == 'String':
-                self.line(f'static const char* const {name} = {self.c_literal_for(node._value)};')
+                self.line(f'static const char* const {c_name(name)} = {self.c_literal_for(node._value)};')
             elif ty.kind == 'List':
                 n = len(node._value)
                 elem = self.ty_c(ty.element) if ty.element.kind != 'Any' else 'long long'
                 elems = ', '.join(self.c_literal_for(v) for v in node._value)
-                self.line(f'static const {elem} {name}[{n}] = {{ {elems} }};')
+                self.line(f'static const {elem} {c_name(name)}[{n}] = {{ {elems} }};')
             else:
-                self.line(f'static const {self.ty_c(ty)} {name} = {self.c_literal_for(node._value)};')
+                self.line(f'static const {self.ty_c(ty)} {c_name(name)} = {self.c_literal_for(node._value)};')
         if self.a.consts:
             self.line('')
 
@@ -3390,13 +3580,13 @@ class Codegen:
             if ty is not None and ty.kind == 'List':
                 elem = self.ty_c(ty.element) if ty.element is not None and ty.element.kind != 'Any' else '__int128'
                 cv = 'const ' if p.const else ''
-                params.append(f'{cv}{elem}* {p.name}')
-                params.append(f'long long {p.name}_len')
+                params.append(f'{cv}{elem}* {c_name(p.name)}')
+                params.append(f'long long {c_name(p.name)}_len')
             else:
                 t = self.ty_c(ty)
                 if p.const:
                     t = f'const {t}'
-                params.append(f'{t} {p.name}')
+                params.append(f'{t} {c_name(p.name)}')
         ret = self.c_return_type(fn)
         self.line(f'{ret} {c_name(fn.name)}({", ".join(params)}) {{')
         self.indent = 1
@@ -3454,7 +3644,7 @@ class Codegen:
         if isinstance(node, VarDecl):
             if node.value is None:
                 if getattr(node, '_bare_return', False):
-                    self.line(f'return {node.name};')
+                    self.line(f'return {c_name(node.name)};')
                 return  # bare 'x;' repeat: no-op (var already declared)
             if getattr(node, '_is_assign', False):
                 self.emit_assign_stmt(node.name, node.value)
@@ -3462,24 +3652,24 @@ class Codegen:
             # fresh declaration
             ty = self.ty_or_default(node)
             if ty.kind == 'Struct':
-                self.line(f'{self.ty_c(ty)} {node.name} = {self.expr_c(node.value)};')
+                self.line(f'{self.ty_c(ty)} {c_name(node.name)} = {self.expr_c(node.value)};')
                 return
             if ty.kind == 'List':
                 if isinstance(node.value, Name) and \
                         getattr(node.value, '_ty', None) is not None and \
                         getattr(node.value, '_ty').kind == 'List':
                     sfx = self._list_suffix(ty)
-                    self.line(f'poet_l{sfx} {node.name} = '
-                              f'poet_copy_{sfx}(&{node.value.name});')
+                    self.line(f'poet_l{sfx} {c_name(node.name)} = '
+                              f'poet_copy_{sfx}(&{c_name(node.value.name)});')
                     return
                 if isinstance(node.value, Call):
                     sfx = self._list_suffix(ty)
-                    self.line(f'poet_l{sfx} {node.name} = {self.expr_c(node.value)};')
+                    self.line(f'poet_l{sfx} {c_name(node.name)} = {self.expr_c(node.value)};')
                     return
                 self.line(self.var_decl_c(node, node.name))
                 return
             init = self.expr_c(node.value) if node.value is not None else self.c_default(ty)
-            self.line(f'{self.ty_c(ty)} {node.name} = {init};')
+            self.line(f'{self.ty_c(ty)} {c_name(node.name)} = {init};')
             return
         if isinstance(node, IfStmt):
             self.line(f'if ({self.expr_c(node.cond)}) {{')
@@ -3546,7 +3736,7 @@ class Codegen:
             expr = node.expr
             if isinstance(expr, Binary) and expr.op == '::' and isinstance(expr.left, Member):
                 obj_c = self.expr_c(expr.left.obj)
-                self.line(f'({obj_c}).{expr.left.field} = {self.expr_c(expr.right)};')
+                self.line(f'({obj_c}).{c_name(expr.left.field)} = {self.expr_c(expr.right)};')
                 return
             if isinstance(expr, Binary) and expr.op == '::' and isinstance(expr.left, Index):
                 base = expr.left.base
@@ -3555,9 +3745,9 @@ class Codegen:
                     bt = getattr(base, '_ty', None)
                     if bt is not None and bt.kind == 'List' and self._is_dynamic_list(base.name):
                         sfx = self._list_suffix(bt)
-                        self.line(f'poet_dyn_set_{sfx}(&{base.name}, {idx}, {self.expr_c(expr.right)});')
+                        self.line(f'poet_dyn_set_{sfx}(&{c_name(base.name)}, {idx}, {self.expr_c(expr.right)});')
                     else:
-                        self.line(f'{base.name}[{idx}] = {self.expr_c(expr.right)};')
+                        self.line(f'{c_name(base.name)}[{idx}] = {self.expr_c(expr.right)};')
                 else:
                     raise PoetError('element assignment target must be a list variable',
                                     node.line, node.col, 'semantic')
@@ -3588,11 +3778,11 @@ class Codegen:
             ty = target
             if self._is_dynamic_list(name):
                 sfx = self._list_suffix(ty)
-                self.line(f'{name} = poet_copy_{sfx}(&{self.expr_c(value)});')
+                self.line(f'{c_name(name)} = poet_copy_{sfx}(&{self.expr_c(value)});')
             else:
-                self.line(f'memcpy({name}, {self.expr_c(value)}, sizeof({self.expr_c(value)}));')
+                self.line(f'memcpy({c_name(name)}, {self.expr_c(value)}, sizeof({self.expr_c(value)}));')
             return
-        self.line(f'{name} = {self.expr_c(value)};')
+        self.line(f'{c_name(name)} = {self.expr_c(value)};')
 
     def _target_list_info(self, name):
         """Returns Ty when the assignment target is a list variable."""
@@ -3621,7 +3811,7 @@ class Codegen:
         if isinstance(it, Call) and it.func == 'range':
             start = self.expr_c(it.args[0])
             end = self.expr_c(it.args[1])
-            self.line(f'for (__int128 {node.var} = {start}; {node.var} < {end}; ++{node.var}) {{')
+            self.line(f'for (__int128 {c_name(node.var)} = {start}; {c_name(node.var)} < {end}; ++{c_name(node.var)}) {{')
             self.indent += 1
             self.emit_block(node.body)
             self.indent -= 1
@@ -3635,7 +3825,7 @@ class Codegen:
             self.line(f'{{ const {elem} __arr[] = {{ {", ".join(self.expr_c(x) for x in it.items)} }};')
             self.line(f'    for (size_t __i = 0; __i < {n}; ++__i) {{')
             self.indent += 1
-            self.line(f'{elem} {node.var} = __arr[__i];')
+            self.line(f'{elem} {c_name(node.var)} = __arr[__i];')
             self.emit_block(node.body)
             self.indent -= 1
             self.line('}')
@@ -3646,9 +3836,9 @@ class Codegen:
             elem = self.ty_c(elem_ty) if elem_ty.kind != 'Any' else '__int128'
             if self._is_dynamic_list(it.name):
                 sfx = self._list_suffix(t)
-                self.line(f'for (long long __i = 0; __i < {it.name}.len; ++__i) {{')
+                self.line(f'for (long long __i = 0; __i < {c_name(it.name)}.len; ++__i) {{')
                 self.indent += 1
-                self.line(f'{elem} {node.var} = poet_dyn_get_{sfx}(&{it.name}, __i);')
+                self.line(f'{elem} {c_name(node.var)} = poet_dyn_get_{sfx}(&{c_name(it.name)}, __i);')
                 self.emit_block(node.body)
                 self.indent -= 1
                 self.line('}')
@@ -3660,9 +3850,9 @@ class Codegen:
                 if self.current_function is not None:
                     is_param = any(p.name == it.name for p in self.current_function.params)
                 if is_param:
-                    self.line(f'for (long long __i = 0; __i < {it.name}_len; ++__i) {{')
+                    self.line(f'for (long long __i = 0; __i < {c_name(it.name)}_len; ++__i) {{')
                     self.indent += 1
-                    self.line(f'{elem} {node.var} = {it.name}[__i];')
+                    self.line(f'{elem} {c_name(node.var)} = {c_name(it.name)}[__i];')
                     self.emit_block(node.body)
                     self.indent -= 1
                     self.line('}')
@@ -3674,14 +3864,14 @@ class Codegen:
             if length == 0:
                 self.line(f'for (size_t __i = 0; __i < 0; ++__i) {{')
                 self.indent += 1
-                self.line(f'{elem} {node.var} = 0; (void){node.var};')
+                self.line(f'{elem} {c_name(node.var)} = 0; (void){c_name(node.var)};')
                 self.emit_block(node.body)
                 self.indent -= 1
                 self.line('}')
                 return
             self.line(f'for (size_t __i = 0; __i < {length}; ++__i) {{')
             self.indent += 1
-            self.line(f'{elem} {node.var} = {it.name}[__i];')
+            self.line(f'{elem} {c_name(node.var)} = {c_name(it.name)}[__i];')
             self.emit_block(node.body)
             self.indent -= 1
             self.line('}')
@@ -3705,7 +3895,7 @@ class Codegen:
         if isinstance(node, BoolLit):
             return '1' if node.value else '0'
         if isinstance(node, Name):
-            return node.name
+            return c_name(node.name)
         if isinstance(node, StructInit):
             decl = self.a.structs.get(node.sname)
             parts = []
@@ -3719,7 +3909,7 @@ class Codegen:
             return f'(poet_s_{node.sname}){{ {", ".join(parts)} }}'
         if isinstance(node, Member):
             obj = self.expr_c(node.obj)
-            return f'({obj}).{node.field}'
+            return f'({obj}).{c_name(node.field)}'
         if isinstance(node, Index):
             base = self.expr_c(node.base)
             idx = self.expr_c(node.index)
@@ -3779,15 +3969,17 @@ class Codegen:
                 t = getattr(arg, '_ty', None)
                 if isinstance(arg, ListLit):
                     return f'{len(arg.items)}LL'
+                if t is not None and t.kind == 'String':
+                    return f'poet_str_len({args[0]})'
                 if isinstance(arg, Name):
                     if t is not None and t.kind == 'List' and self._is_dynamic_list(arg.name):
-                        return f'{arg.name}.len'
+                        return f'{c_name(arg.name)}.len'
                     length = self._list_len_of(arg.name, t)
                     if length is not None:
                         return f'{length}LL'
                     # param or unknown: header len
                     if t is not None and t.kind == 'List':
-                        return f'({arg.name}_len)'
+                        return f'({c_name(arg.name)}_len)'
                 return f'(long long)(sizeof({args[0]}) / sizeof({args[0]}[0]))'
             if node.func in BUILTINS_MUTATORS:
                 if node.func == 'push':
@@ -3839,7 +4031,7 @@ class Codegen:
             if isinstance(callee, Name):
                 cty = getattr(callee, '_ty', None)
                 if cty is not None and cty.kind == 'Func':
-                    return f'(*{callee.name})({", ".join(args)})'
+                    return f'(*{c_name(callee.name)})({", ".join(args)})'
             # list arguments expand to (pointer, length) parameter pair
             fn = self.a.functions.get(node.func)
             parts = []
@@ -3855,12 +4047,12 @@ class Codegen:
                             parts.append(f'{tmp}.len')
                         elif isinstance(a_node, Name) and p_ty is not None and \
                                 p_ty.kind == 'List' and self._is_dynamic_list(a_node.name):
-                            parts.append(f'{a_node.name}.data')
-                            parts.append(f'{a_node.name}.len')
+                            parts.append(f'{c_name(a_node.name)}.data')
+                            parts.append(f'{c_name(a_node.name)}.len')
                         elif isinstance(a_node, Name):
                             length = self._list_len_of_expr(a_node, at)
                             parts.append(a_c)
-                            parts.append(f'{length}LL' if length is not None else f'{a_node.name}_len')
+                            parts.append(f'{length}LL' if length is not None else f'{c_name(a_node.name)}_len')
                         else:
                             parts.append(a_c)
                             parts.append('0LL')
@@ -3891,7 +4083,7 @@ class Codegen:
 
 def main():
     parser = argparse.ArgumentParser(description='Poet compiler (Poet -> C)')
-    parser.add_argument('command', choices=['compile', 'run'], nargs='?', default='compile')
+    parser.add_argument('command', choices=['compile', 'run', 'check'], nargs='?', default='compile')
     parser.add_argument('file', help='path to the .poet file')
     parser.add_argument('--classpath', default='',
                         help=f'extra import directories, separated by {os.pathsep}')
@@ -3909,12 +4101,19 @@ def main():
     try:
         with open(path, 'rb') as fh:
             src = _read_text(fh)
+        set_current_source(path, src)
         program = Parser(lex(src, path), path).parse()
         analyzer = Analyzer(path, classpath)
         program = analyzer.resolve_imports(program, set(), [])
         program = analyzer.analyze(program)
+        if args.command == 'check':
+            sys.exit(0)
         c_src = Codegen(analyzer, path).emit(program)
     except PoetError as e:
+        if e.file is None:
+            e.file = path
+            if e.line is not None and e.col is None:
+                e.col = 1
         print(str(e), file=sys.stderr)
         sys.exit(2)
     except Exception as e:
@@ -3929,7 +4128,10 @@ def main():
         pass  # the C file is the build artifact; --keep-c is a no-op now
 
     cc = os.environ.get('CC', 'clang')
-    cmd = [cc, c_file, '-o', out_exe]
+    # POET_CFLAGS lets the fuzz harness build with sanitizers
+    # (-fsanitize=address,undefined) without changing the CLI surface.
+    extra = os.environ.get('POET_CFLAGS', '').split()
+    cmd = [cc, c_file, '-o', out_exe] + extra
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         print(f'error[cc]: {cc} failed:', file=sys.stderr)

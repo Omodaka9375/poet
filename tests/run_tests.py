@@ -32,13 +32,18 @@ GOLDEN = [
     ('constref.poet', '10\n', ''),
     ('dynlist.poet', '0\n5\n10\n50\n15\n6\n50\n5\n20\n4\n95\n999\n10\n', ''),
     ('struct1.poet', '3\n4\n7\n7\n99\n8464\n', ''),
+    # len("Hello World") is 11; the old value 8 was sizeof(char*) leaking
+    # through the fallback branch instead of a real string length.
     ('strings2.poet',
-     '8\n6\n-1\nHello\nWorld\ntrue\nfalse\ntrue\ntrue\ntrue\nHello World!\n5x\n', ''),
+     '11\n6\n-1\nHello\nWorld\ntrue\nfalse\ntrue\ntrue\ntrue\nHello World!\n5x\n', ''),
     ('loops.poet', '0\n1\n2\n-1\n1\n3\n5\n7\n9\n', ''),
     ('elif1.poet', 'two\nhit 5\n', ''),
     ('fnval.poet', '10\n15\n', ''),
     ('mapfilter.poet', '2\n10\n1\n3\n', ''),
     ('result.poet', '5\ndivide by zero\n', ''),
+    # identifiers that collide with C keywords (variables, params, statics,
+    # struct fields) must emit as poet_<name> at every reference.
+    ('cnames.poet', '11\n3\n9\n3\n', ''),
 ]
 
 ERROR_CASES = [

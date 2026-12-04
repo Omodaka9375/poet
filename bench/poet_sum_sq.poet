@@ -1,0 +1,5 @@
+count!: 0;
+for: i in range(0, 500000) >
+  count :: count + i * i;
+>;
+log(count);

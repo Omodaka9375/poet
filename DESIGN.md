@@ -27,34 +27,49 @@ CLI: `python poet.py compile <file.poet> [--run] [-o <exe>]`
 ## Grammar (EBNF)
 
 ```
-program      := (import_stmt | decl | statement)* EOF
-import_stmt  := 'use' STRING ';'
-decl         := const_decl | var_decl | func_decl
+program      := (import_stmt | pub_decl | statement)* EOF
+import_stmt  := 'use' STRING ('as' IDENT)? ';'
+pub_decl     := 'pub' (var_decl | const_decl | func_decl | struct_decl)
+decl         := const_decl | var_decl | func_decl | struct_decl
 const_decl   := 'const' IDENT ':' expr ';'
-var_decl     := IDENT ('!')? ':' expr ';'      # also bare 'x;' and 'x!:'
-func_decl    := ('pure')? IDENT ':' (param (',' param)*)? '>' block '>;'
-param        := ('const')? IDENT
-block        := statement* '>;'                # in a function body a top-level
-                                               # '> expr ;' return also closes it
-statement    := var_decl | const_decl | func_decl | if_stmt | for_stmt
-             | while_stmt | return_stmt | expr_stmt
-return_stmt  := '>' expr ';'
-if_stmt      := 'if' '(' expr ')' '>' block ('else' '>' block)?
+var_decl     := IDENT ('!')? ':' expr ';'       # '!' = static (x!:), also
+             | IDENT ('!')? ';'                 # bare decl 'x;' / 'x!;'
+func_decl    := 'pure'? IDENT ':' (param (',' param)*)? '>' block '>;'
+param        := 'const'? IDENT
+struct_decl  := 'struct' IDENT '{' IDENT (',' IDENT)* '}' ';'
+             | IDENT ':' 'struct' '{' IDENT (',' IDENT)* '}' ';'
+block        := statement* '>;'                 # inside a function body a
+                                               # '> expr;' return also closes it
+statement    := var_decl | const_decl | func_decl | struct_decl
+             | if_stmt | for_stmt | while_stmt | switch_stmt
+             | break_stmt | continue_stmt | return_stmt | expr_stmt
+if_stmt      := 'if' '(' expr ')' '>' block ('elif' '(' expr ')' '>' block)*
+                   ('else' '>' block)? '>'  # the '>';' comes from the blocks
 for_stmt     := 'for' ':'? IDENT 'in' expr '>' block
 while_stmt   := 'while' ':'? '(' expr ')' '>' block
+switch_stmt  := 'switch' '(' expr ')' '{' case* '}' ';'
+case         := 'case' expr ':' '>' statement* '>;'   # implicit break per body
+break_stmt   := 'break' ';'
+continue_stmt := 'continue' ';'
+return_stmt  := '>' expr ';'
 expr_stmt    := expr ';'
 expr         := assignment
-assignment   := compare ('::' assignment)?
+assignment   := logical_or ('::' assignment)?
+logical_or   := logical_and ('||' logical_and)*
+logical_and  := compare ('&&' compare)*
 compare      := additive (('=='|'!='|'<'|'<='|'>'|'>=') additive)?
 additive     := multiplicative (('+'|'-') multiplicative)*
 multiplicative := unary (('*'|'/'|'%') unary)*
-unary        := ('!'|'-') unary | postfix
-postfix      := primary ( '(' args? ')' | '[' expr ']' )*
+unary        := ('!'|'-'|'+') unary | postfix
+postfix      := primary ( '(' args? ')' | '[' expr ']' | '.' IDENT )*
 primary      := INT | FLOAT | STRING | 'true' | 'false'
-             | IDENT
-             | '(' expr ')'                      # grouped expression
-             | '(' (expr (',' expr)*)? ')'       # list literal / empty list
-             | 'if' '(' expr ',' expr ':' expr ')'   # ternary (depth-1 comma)
+             | IDENT                              # variable or function name
+             | IDENT '{' expr (',' expr)* '}'     # struct initializer
+             | '(' expr ')'                       # grouped expression
+             | '(' (expr (',' expr)*)? ')'        # list literal / empty list
+             | 'if' '(' expr ',' expr ':' expr ')' # ternary (depth-1 comma)
+             | 'struct' '{' IDENT (',' IDENT)* '}' # inline struct type
+args         := expr (',' expr)*
 ```
 
 Key disambiguations:
@@ -65,10 +80,16 @@ Key disambiguations:
   parenthesized contents for a depth-1 comma before parsing.
 - `f: x >` (function) vs `x: 1;` (variable) is decided by a two-token peek:
   after `IDENT ':'` a parameter list ending in `>` is a function.
+- `x: struct { a, b };` vs `x: expr;` is decided by a one-token peek after
+  the `:`; `struct` there means an inline struct-type declaration.
+- `p { 1, 2 }` is a struct initializer only in the primary position (a bare
+  `IDENT '{'`); blocks never start with a bare identifier followed by `{`.
 - `>` terminates a block and `>;` closes it; a top-level `> expr ;` in a
   function body is a return (the doc's `> a;` form).
 - A trailing bare `x;` statement in a function body is an implicit
   `return x;` (the doc's `f: x >> x` prototype intent).
+- In `use "mod" as m;`, `as` is a soft keyword: it is only consumed after
+  a string literal, so `as` stays usable as an identifier elsewhere.
 
 ## Types and structural inference
 
@@ -184,10 +205,13 @@ if (is_ok(r)) > log(unwrap(r)); > else > log(err_of(r)); >;
 
 ## C keyword escaping
 
-Poet has no reserved words beyond the frozen control set, so a program may
-name a function `double` or `switch`. Any identifier that collides with a
-C keyword is emitted as `poet_<name>` (uniform for functions, variables,
-parameters, and call sites).
+The reserved control set is exactly the lexer's keyword table: `use`,
+`const`, `pure`, `if`, `else`, `elif`, `for`, `in`, `while`, `switch`,
+`case`, `break`, `continue`, `struct`, `pub`, `true`, `false` (`as` is soft,
+see disambiguations). Every other word is a valid identifier, so a program
+may name a function `double` or `default`. Any identifier that collides with
+a **C** keyword is emitted as `poet_<name>` (uniform for functions,
+variables, parameters, and call sites).
 
 ## Strings
 
@@ -272,10 +296,74 @@ pure. A pure function may be called from a const initializer.
 
 ## Error model
 
-All diagnostics carry `file:line:col` and a stable `[kind]` tag. Compilation
-fails with exit code 2; the generated C reports `runtime error: <meaning>`
-on stderr and exits with code 1. Runtime checks: division by zero,
-out-of-bounds indexing, string scratch-buffer overflow.
+All diagnostics carry `file:line:col` and a stable `Pnnnn` code (see
+`diagnostics.py`; codes are a frozen contract, assigned by an ordered pattern
+table and covered by `tools/check_codes.py` + `tests/diag_cases.py`). A
+diagnostic prints the source line with a caret and a fix hint:
+
+```text
+prog.poet:2:11: error: [P0520] nested list literals are not supported
+  note: build the inner list separately, or use a list of structs
+   2 | const b: (a, a);
+                 ^
+```
+
+Compilation fails with exit code 2; the generated C reports `runtime error:
+<meaning>` on stderr and exits with code 1. Runtime checks: division by zero,
+out-of-bounds indexing, pop from empty list, string scratch-buffer overflow.
+
+## Defined edge cases
+
+Behaviors the earlier draft left open, now pinned down:
+
+- **Int overflow**: `Int` is `__int128`; values that overflow 128 bits are
+  undefined (wrapping is not guaranteed). Practical ceiling: ~1.7e38;
+  `fib(100)` is a golden test. Division truncates toward zero, like C.
+- **Division by zero**: compile-time `0` divisor or constant-folded zero ->
+  compile error `[P0803]`; runtime zero -> `runtime error: division by zero`
+  exit 1. `x % 0` the same.
+- **Integer literal that does not fit Int**: rejected at lexing with a
+  diagnostic (`[P0102]` family), not silently wrapped.
+- **String mutation**: strings are immutable values; there is no in-place
+  write. `+` builds a fresh buffer, `slice` copies, comparison is `strcmp`.
+  No string can alias another string's buffer except through the shared
+  scratch buffer, whose capacity exhaustion is a runtime error exit 1.
+- **Struct field type conflicts**: a field's type comes from its first
+  initializer; a later write of a different type is `[P0418]`. Two structs
+  with the same field names and types are the same type (structural).
+- **Nested lists**: not supported anywhere (`[P0520]`); use lists of structs.
+- **`len()` of a param list**: parameters are `(ptr, len)` views; `len` is
+  the passed length, and element writes through them are rejected (`P0505`).
+- **Empty list `()`**: length grows from 0 by `push`; `pop`/`remove` on it
+  are runtime errors, not compile errors, because length is runtime state.
+- **Function value type conflicts**: a parameter that receives different
+  functions at different call sites takes the join if the signatures are
+  compatible; otherwise `[P1013]`.
+- **Unreachable code after `return`/`break`/`continue`**: allowed, no warning
+  yet (candidate diagnostic).
+
+## Fuzzing and robustness
+
+`tools/fuzz.py` generates programs two ways (runtime templates with known
+output, and grammar-random perturbation). Acceptance for any change:
+
+```text
+make fuzz                              # 1000 programs, 0 failures
+make fuzz FUZZN=10000                  # the full acceptance batch
+make fuzz-san FUZZN=1000               # same with ASan/UBSan requested
+```
+
+The harness compiles+runs in a thread pool (`POET_FUZZ_JOBS`, default 4);
+10,000 programs take roughly 15-25 minutes on 8 workers on this host.
+
+A run passes when every input yields either a working binary or a `Pnnnn`
+diagnostic: no Python traceback, no `[internal]`, no binary that crashes
+(exit > 1), no hang, and every program in the template table prints its
+golden output. Sanitizer note: the LLVM 22 toolchain on this host has no
+MSVC-compatible compiler-rt (link fails / ASan exes abort with
+DLL-not-found), so the harness probes this first and falls back to
+unsanitized with a printed note; sanitizer failures still count against
+CI where the runtime is available.
 
 ## 128-bit integers
 
@@ -307,19 +395,109 @@ Mapping (frozen):
 poem_std.poet holds the shared poem state (`them`, `i_do`) and is imported
 by every translated poem.
 
+## Known limitations
+
+Tracked, not silently broken. None of these pass silently - each is caught
+before a bad binary is produced:
+
+- **Functions reading non-static globals.** A function may only reference a
+  top-level variable declared `static` (`x!:`) or a `const`. A bare
+  `x: 1;` top-level variable is emitted inside `main`, so `f` cannot see it.
+  Today this surfaces as a `clang` failure on the generated C (the compiler
+  still refuses to emit a broken binary); the proper fix is either to hoist
+  non-static top-level vars to file scope in codegen or to reject the
+  reference with a diagnostic. The corpus only reads `x!:`/`const` from
+  functions, so nothing currently hits this.
+- **`default`, `int`, `double`, `switch`, ... as identifiers.** These collide
+  with **C** keywords and are escaped to `poet_<name>` everywhere the value
+  is emitted (function names, variables, parameters, struct fields, statics,
+  `x!:` lists, and all reference sites). `examples/cnames.poet` is the
+  regression test. Poet's own reserved words (`switch`, `case`, `struct`,
+  `pub`, `if`, ...) cannot be used as identifiers and are rejected at parse.
+
+## Roadmap decisions (accept / reject)
+
+The mission (top of this file) is a *small, compiled, no-GC DSL for gaming
+routines* whose output is portable C. A generalization is admitted only if it
+keeps that true. The three live roadmap candidates, decided:
+
+**ACCEPT - string interpolation, deferred.** `"...{expr}..."` lowers to
+`str(expr) + "..."` concatenation. It is pure, adds no runtime, and the
+poem/gaming corpus already writes `str(n) + " items"` by hand constantly, so
+it removes the single most repeated idiom. It is deferred rather than landed
+now because it touches the string lexer, const evaluation, the scratch-buffer
+overflow guard, and the poem front-end all at once; that is a feature-grade
+change, and this pass was scoped to hardening, not growth. Tracked, not
+built.
+
+**REJECT - closures.** Function values already exist as function pointers. A
+closure needs a heap capture environment, i.e. an allocation with a lifetime
+that is not just "malloc once, never free". That is an implicit GC, which the
+design explicitly rules out, and it breaks the portable-C claim (no
+nested-function lowering on the C toolchains in scope).
+*Kill case:* if a routine ever needs captures, it is a struct holding the
+captured fields plus a function - already expressible.
+
+**REJECT - generics / interfaces for `List<T>`.** Lists are already one
+homogeneous type per element kind (Int/Float/String), chosen by inference. A
+generic `List<T>` or `T` parameter needs either monomorphization (which
+Poet's global-inference model already does implicitly for the concrete kinds)
+or `void*` + runtime type tags, which reintroduces dynamic dispatch and
+unchecked casts that the type system currently forbids.
+*Kill case:* there is no generic function to write; the only parameterized
+helpers (map/filter) are typed by their call sites, and that inference is
+enough. A `T` would let one program compile a list twice with no benefit.
+
+The already-shipped generalizations (function values, namespaced modules,
+Result errors, break/continue/elif/switch, dynamic lists, structs) cover the
+corpus. Nothing else is on the language roadmap; the remaining work is
+tooling quality.
+
 ## Build
 
 - `Makefile` with `CC ?= clang`. `g++` on this machine is the GNU Arm
   Embedded Toolchain 10.2.1 (cross-compiler, cannot build native Windows
   executables); clang 22.1.7 (`x86_64-pc-windows-msvc`) is the native
   toolchain. Documented substitution for the wish-list's g++.
-- `make test` / `make verify`: full golden suite.
+- `make test` / `make verify`: full suite, defined as the four suites below.
 - `make all`: build every example.
+- `make fuzz FUZZN=1000`: robustness acceptance run.
+- `make bench`: Poet binary vs handwritten C baseline (`bench/`).
+- `make fmt`: reformat examples in place (token-preserving).
 - `make clean`.
+
+## Tooling
+
+- `tools/poet.py check <file>` is built into the compiler CLI (parse + analyze
+  only, no codegen, no clang; exit 2 with the diagnostic).
+- `tools/poetfmt.py` formats `.poet` files in place (`-w`); it refuses to
+  write unless the reformatted source re-lexes to the identical token stream,
+  so formatting is semantics-preserving by construction.
+- `tools/poetlsp.py` is a stdio LSP server (diagnostics, go-to-definition,
+  hover). Navigation works off the parse tree so it keeps working while the
+  buffer has errors. Wiring: `command: ["python", "tools/poetlsp.py"]`,
+  `fileTypes: ["poet"]`.
+- `tools/bench.py` runs the benchmark against `bench/poet_sum_sq.c`.
+- `tools/fuzz.py` is the fuzz harness.
 
 ## Tests
 
-`tests/run_tests.py`:
+`make verify` runs four suites, all of which must pass:
+
+1. `tests/run_tests.py` - the golden/error/runtime/poem suites below.
+2. `tools/check_codes.py` - static diagnostic-code coverage: every `raise
+   PoetError` resolves to a real code, and every code rule matches a message
+   the compiler actually produces (no dead rules).
+3. `tests/diag_cases.py` - one real program per code, asserting the emitted
+   message, code, and caret location.
+4. `tests/fmt_test.py` - formatter conformance: format is idempotent and the
+   formatted program compiles and prints identically.
+5. `tests/lsp_test.py` - LSP smoke test: diagnostics, definition, hover.
+
+Plus the acceptance runs (not part of `make verify`): `make fuzz` (1000
+programs) and `make bench`.
+
+`tests/run_tests.py` itself covers:
 
 - 18 golden programs (byte-for-byte stdout): hello, fib(56), fib(100),
   factorial(10), consts, lists/indexing, strings, str(), classpath

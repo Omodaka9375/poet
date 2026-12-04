@@ -1,0 +1,12 @@
+double: 2;
+default: 1;
+extern!: 10;
+point: struct { signed, default };
+p: point { 3, 5 };
+p.default :: p.default + 1;
+pick: int > extern + int;
+>;
+log(pick(1));
+log(default + double);
+log(p.signed + p.default);
+log(len((1, 2, 3)));

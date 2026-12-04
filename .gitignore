@@ -1,5 +1,8 @@
 examples/*.exe
 examples/*.c
+build/
+/*.exe
+/*.c
 *.o
 __pycache__/
 examples/poem_out.poet
