@@ -17,7 +17,7 @@ EXAMPLES := examples/hello.poet examples/fib.poet examples/fib100.poet \
             examples/struct1.poet examples/strings2.poet examples/loops.poet \
             examples/elif1.poet examples/fnval.poet examples/mapfilter.poet \
             examples/result.poet examples/cnames.poet examples/ns.poet \
-            examples/dynlist.poet
+            examples/dynlist.poet examples/globals.poet
 
 .PHONY: all test verify poem clean run fuzz fuzz-san bench fmt
 

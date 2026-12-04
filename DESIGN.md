@@ -400,14 +400,16 @@ by every translated poem.
 Tracked, not silently broken. None of these pass silently - each is caught
 before a bad binary is produced:
 
-- **Functions reading non-static globals.** A function may only reference a
-  top-level variable declared `static` (`x!:`) or a `const`. A bare
-  `x: 1;` top-level variable is emitted inside `main`, so `f` cannot see it.
-  Today this surfaces as a `clang` failure on the generated C (the compiler
-  still refuses to emit a broken binary); the proper fix is either to hoist
-  non-static top-level vars to file scope in codegen or to reject the
-  reference with a diagnostic. The corpus only reads `x!:`/`const` from
-  functions, so nothing currently hits this.
+- **Globals.** Every top-level variable (static or not) lives at file scope,
+  so functions can read and write it. A non-static `x: value;` emits a
+  file-scope `static` declaration and its initializer runs inside `main` in
+  program order (a list literal is malloc-copied in place on each run, and a
+  later `x: (1, 2, 3);` reassigns it the same way). Statics (`x!:`) and
+  `const` are emitted as constants with no per-run init. `examples/globals.poet`
+  is the regression test.
+- **Assigning a non-list to a list variable.** `x: (5);` after `x: (1, 2);`
+  is a type error the analyzer should catch but does not yet, so it reaches
+  codegen and fails at clang instead of with a clean `[Pnnnn]`.
 - **`default`, `int`, `double`, `switch`, ... as identifiers.** These collide
   with **C** keywords and are escaped to `poet_<name>` everywhere the value
   is emitted (function names, variables, parameters, struct fields, statics,

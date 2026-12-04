@@ -44,6 +44,8 @@ GOLDEN = [
     # identifiers that collide with C keywords (variables, params, statics,
     # struct fields) must emit as poet_<name> at every reference.
     ('cnames.poet', '11\n3\n9\n3\n', ''),
+    # functions may read and write non-static globals (list/scalar/string).
+    ('globals.poet', '10\n30\n9\n120\n121\n4\n4\n', ''),
 ]
 
 ERROR_CASES = [

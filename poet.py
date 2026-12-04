@@ -3445,13 +3445,56 @@ class Codegen:
                 items = node.value.items
                 elems = ', '.join(self.expr_c(it) for it in items)
                 cty = self._list_c_type(ty)
+                elem = (self.ty_c(ty.element) if ty.element is not None
+                        and ty.element.kind != 'Any' else '__int128')
                 return (f'{cty} {name} = {{ {len(items)}LL, {len(items)}LL, '
                         f'(void*)0 }};\n'
-                        f'{{ static const __int128 __init_{name}[] = {{ {elems} }};\n'
-                        f'  {name}.data = poet_xmalloc(sizeof(__int128) * {len(items)});\n'
+                        f'{{ static const {elem} __init_{name}[] = {{ {elems} }};\n'
+                        f'  {name}.data = poet_xmalloc(sizeof({elem}) * {len(items)});\n'
                         f'  memcpy({name}.data, __init_{name}, sizeof(__init_{name})); }}')
             return f'{self._list_c_type(ty)} {name} = {{ 0LL, 0LL, (void*)0 }};'
         return f'{prefix}{self.ty_c(ty)} {name} = {self.expr_c(node.value) if node.value is not None else self.c_default(ty)};'
+
+    # -- top-level globals ------------------------------------------------
+    #
+    # A non-static global lives at file scope (so functions can read and write
+    # it) and is initialized inside main, in program order. Statics (x!:) and
+    # consts are already file-scope; see emit().
+
+    def emit_globals(self):
+        """File-scope declarations for non-static globals, before functions."""
+        any_decl = False
+        for name, node in self.a.top_vars.items():
+            if node.static:
+                continue
+            ty = self.ty_or_default(node)
+            cname = c_name(name)
+            if ty.kind == 'List':
+                self.line(f'static {self._list_c_type(ty)} {cname} = '
+                          f'{{ 0LL, 0LL, (void*)0 }};')
+            else:
+                self.line(f'static {self.ty_c(ty)} {cname};')
+            any_decl = True
+        if any_decl:
+            self.line('')
+
+    def emit_global_init(self, node):
+        """Initialize a hoisted global inside main (assignment form)."""
+        name = c_name(node.name)
+        ty = self.ty_or_default(node)
+        if ty.kind == 'List':
+            sfx = self._list_suffix(ty)
+            if isinstance(node.value, ListLit):
+                self.emit_dyn_list_init(name, ty, node.value.items)
+                return
+            if isinstance(node.value, Name):
+                self.line(f'{name} = poet_copy_{sfx}(&{c_name(node.value.name)});')
+                return
+            self.line(f'{name} = {self.expr_c(node.value)};')
+            return
+        init = (self.expr_c(node.value) if node.value is not None
+                else self.c_default(ty))
+        self.line(f'{name} = {init};')
 
     # -- program --
     def emit(self, program):
@@ -3515,6 +3558,9 @@ class Codegen:
         if any(n.static for n in self.a.top_vars.values()):
             self.line('')
 
+        # non-static globals: file-scope declarations, initialized in main
+        self.emit_globals()
+
         # functions
         for fn in self.a.functions.values():
             self.emit_function(fn)
@@ -3533,19 +3579,8 @@ class Codegen:
                 if getattr(node, '_is_assign', False):
                     self.emit_statement(node)
                     continue
-                ty = getattr(node, '_ty', None)
-                if ty is not None and ty.kind == 'List' and isinstance(node.value, Name) and \
-                        getattr(node.value, '_ty', None) is not None and \
-                        getattr(node.value, '_ty').kind == 'List':
-                    sfx = self._list_suffix(ty)
-                    self.line(f'poet_l{sfx} {node.name} = '
-                              f'poet_copy_{sfx}(&{node.value.name});')
-                    continue
-                if ty is not None and ty.kind == 'List' and isinstance(node.value, Call):
-                    sfx = self._list_suffix(ty)
-                    self.line(f'poet_l{sfx} {node.name} = {self.expr_c(node.value)};')
-                    continue
-                self.line(self.var_decl_c(node, node.name))
+                # hoisted global: initialize where the declaration was written
+                self.emit_global_init(node)
                 continue
             self.emit_statement(node)
 
@@ -3772,11 +3807,34 @@ class Codegen:
             return
         raise PoetError(f'unhandled statement {type(node).__name__}', node.line, node.col, 'semantic')
 
+    def emit_dyn_list_init(self, name, ty, items):
+        """In-place re-init of a dynamic list `name` to the given literal items.
+        Allocates fresh storage, resets len/cap, copies the elements. Reused by
+        global init and by `name: (a, b, c);` reassignment."""
+        if not items:
+            self.line(f'{name} = ({self._list_c_type(ty)}){{ 0LL, 0LL, (void*)0 }};')
+            return
+        elem = (self.ty_c(ty.element) if ty.element is not None
+                and ty.element.kind != 'Any' else '__int128')
+        elems = ', '.join(self.expr_c(it) for it in items)
+        n = len(items)
+        self.line('{')
+        self.indent += 1
+        self.line(f'static const {elem} __init_{name}[] = {{ {elems} }};')
+        self.line(f'{name}.data = poet_xmalloc(sizeof({elem}) * {n});')
+        self.line(f'{name}.len = {name}.cap = {n}LL;')
+        self.line(f'memcpy({name}.data, __init_{name}, sizeof(__init_{name}));')
+        self.indent -= 1
+        self.line('}')
+
     def emit_assign_stmt(self, name, value):
         target = self._target_list_info(name)
         if target is not None:
             ty = target
             if self._is_dynamic_list(name):
+                if isinstance(value, ListLit):
+                    self.emit_dyn_list_init(c_name(name), ty, value.items)
+                    return
                 sfx = self._list_suffix(ty)
                 self.line(f'{c_name(name)} = poet_copy_{sfx}(&{self.expr_c(value)});')
             else:
