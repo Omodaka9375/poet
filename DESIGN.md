@@ -426,14 +426,23 @@ The mission (top of this file) is a *small, compiled, no-GC DSL for gaming
 routines* whose output is portable C. A generalization is admitted only if it
 keeps that true. The three live roadmap candidates, decided:
 
-**ACCEPT - string interpolation, deferred.** `"...{expr}..."` lowers to
-`str(expr) + "..."` concatenation. It is pure, adds no runtime, and the
-poem/gaming corpus already writes `str(n) + " items"` by hand constantly, so
-it removes the single most repeated idiom. It is deferred rather than landed
-now because it touches the string lexer, const evaluation, the scratch-buffer
-overflow guard, and the poem front-end all at once; that is a feature-grade
-change, and this pass was scoped to hardening, not growth. Tracked, not
-built.
+**ACCEPT - string interpolation, LANDED.** `"...{expr}..."` desugars to a
+right-leaning `str(expr) + "..."` concat tree: the lexer emits an `ISTRING`
+token holding the raw inner text (escapes intact, one `{...}` hole tracked,
+nesting `{`, `}`, `"` inside a hole rejected with P0103/P0104), the parser
+re-lexes each hole through `parse_expression` and wraps non-string holes in
+`str()`, the analyzer re-checks hole types after function-return inference
+(strict pass: only Int/Float/String/Bool, P0108), and codegen emits the same
+`poet_str_from_*`/`poet_str_concat` calls the `str()` builtin uses. Escape
+extensions: `\{`, `\}`, `\$` prevent hole detection/format. Landing it also
+fixed a real pre-existing runtime bug in the string scratch pool: emitters
+advanced `poet_strbuf_len` WITHOUT reserving the terminating NUL, so any
+append clobbered the previous string's NUL - every depth-3+ `+` chain
+(`"a=" + str(n) + ", b=" + str(m)`, not just interpolation) printed garbage.
+The pool now reserves `len + 1` per string (NUL included), and the bump
+pointer is never reset: strings handed out stay valid for the program's
+whole run (1 MB pool, overflow still aborts). Regression: `examples/interp`
+golden includes a stored interpolated string read again after later appends.
 
 **REJECT - closures.** Function values already exist as function pointers. A
 closure needs a heap capture environment, i.e. an allocation with a lifetime

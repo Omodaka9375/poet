@@ -1,0 +1,33 @@
+name: "World";
+n: 42;
+rate: 2.5;
+flag: true;
+
+log("Hello {name}!");
+log("the answer is {n} items");
+log("rate={rate}");
+log("ok={flag}");
+log("{n + 8}!");
+
+items: (1, 2, 3);
+total: 0;
+for v in items >
+  total :: total + v;
+>;
+log("count={len(items)}, first={items[0]}, total={total}");
+
+pure sq: x >
+  x * x;
+>;
+log("9 squared = {sq(9)}");
+
+say: text >
+  "[{text}]";
+>;
+log(say("wrapped"));
+
+log("interpolation is just str() + concat: {str(n)} ok");
+
+msg: "value is {n * 2}";
+log(msg);
+log("stored: {msg}");

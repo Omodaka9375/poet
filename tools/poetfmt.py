@@ -38,6 +38,10 @@ def render(line, depth_at_start):
         if k == 'STRING':
             s = '"' + s.replace('\\', '\\\\').replace('"', '\\"') \
                        .replace('\n', '\\n').replace('\t', '\\t') + '"'
+        if k == 'ISTRING':
+            # raw interpolation text re-quoted as written: '{' and '}' stay
+            # inside the string, escapes were never decoded by the lexer.
+            s = '"' + s.replace('"', '\\"') + '"'
         if i == 0:
             parts.append(s)
             prev = t

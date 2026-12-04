@@ -46,6 +46,14 @@ GOLDEN = [
     ('cnames.poet', '11\n3\n9\n3\n', ''),
     # functions may read and write non-static globals (list/scalar/string).
     ('globals.poet', '10\n30\n9\n120\n121\n4\n4\n', ''),
+    # "...{expr}..." string interpolation lowers to str() + concat; stored
+    # interpolated strings must stay valid after later appends (the scratch
+    # buffer reserves the terminating NUL for every string it hands out).
+    ('interp.poet',
+     'Hello World!\nthe answer is 42 items\nrate=2.5\nok=true\n50!\n'
+     'count=3, first=1, total=6\n9 squared = 81\n[wrapped]\n'
+     'interpolation is just str() + concat: 42 ok\n'
+     'value is 84\nstored: value is 84\n', ''),
 ]
 
 ERROR_CASES = [

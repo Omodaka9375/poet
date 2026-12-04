@@ -118,6 +118,8 @@ KEYWORDS = {
     'pub': 'KW_PUB',
 }
 
+ESCAPES = {'n': '\n', 't': '\t', '"': '"', '\\': '\\', 'r': '\r', '{': '{', '}': '}', '$': '$'}
+
 
 @dataclass
 class Token:
@@ -162,29 +164,86 @@ def lex(src, file):
             tokens.append(Token(kind, text, start_line, start_col))
             continue
         if c == '"':
+            # pre-scan: an unescaped '{' before the closing quote makes this
+            # an interpolated string, lexed raw and desugared by the parser.
+            j2 = i + 1
+            has_interp = False
+            while j2 < n and src[j2] != '"':
+                if src[j2] == '\\' and j2 + 1 < n:
+                    j2 += 2
+                    continue
+                if src[j2] == '{':
+                    has_interp = True
+                    break
+                j2 += 1
+            if not has_interp:
+                i += 1
+                col += 1
+                buf = []
+                while i < n and src[i] != '"':
+                    if src[i] == '\n':
+                        raise PoetError('unterminated string literal', file, start_line, start_col, 'lex')
+                    if src[i] == '\\' and i + 1 < n:
+                        nxt = src[i + 1]
+                        if nxt not in ESCAPES:
+                            raise PoetError(f'invalid escape \\{nxt}', file, line, col, 'lex')
+                        buf.append(ESCAPES[nxt])
+                        i += 2
+                        col += 2
+                        continue
+                    buf.append(src[i])
+                    i += 1
+                    col += 1
+                if i >= n:
+                    raise PoetError('unterminated string literal', file, start_line, start_col, 'lex')
+                i += 1
+                col += 1
+                tokens.append(Token('STRING', ''.join(buf), start_line, start_col))
+                continue
+            # interpolated: capture the raw inner text (escapes left as
+            # written) while tracking the single {..} interpolation hole.
             i += 1
             col += 1
-            buf = []
-            while i < n and src[i] != '"':
+            raw = []
+            depth = 0
+            while i < n and (src[i] != '"' or depth > 0):
                 if src[i] == '\n':
+                    if depth > 0:
+                        raise PoetError('unterminated interpolation in string literal', file, start_line, start_col, 'lex')
                     raise PoetError('unterminated string literal', file, start_line, start_col, 'lex')
-                if src[i] == '\\' and i + 1 < n:
-                    nxt = src[i + 1]
-                    mapping = {'n': '\n', 't': '\t', '"': '"', '\\': '\\', 'r': '\r'}
-                    if nxt not in mapping:
-                        raise PoetError(f'invalid escape \\{nxt}', file, line, col, 'lex')
-                    buf.append(mapping[nxt])
+                ch = src[i]
+                if ch == '\\' and i + 1 < n:
+                    raw.append(ch)
+                    raw.append(src[i + 1])
                     i += 2
                     col += 2
                     continue
-                buf.append(src[i])
+                if ch == '{':
+                    if depth > 0:
+                        raise PoetError('nested { in string interpolation', file, line, col, 'lex')
+                    depth = 1
+                    raw.append(ch)
+                    i += 1
+                    col += 1
+                    continue
+                if ch == '}' and depth > 0:
+                    depth = 0
+                    raw.append(ch)
+                    i += 1
+                    col += 1
+                    continue
+                if ch == '"' and depth > 0:
+                    raise PoetError('nested string literal in string interpolation', file, line, col, 'lex')
+                raw.append(ch)
                 i += 1
                 col += 1
+            if depth > 0:
+                raise PoetError('unterminated interpolation in string literal', file, start_line, start_col, 'lex')
             if i >= n:
                 raise PoetError('unterminated string literal', file, start_line, start_col, 'lex')
             i += 1
             col += 1
-            tokens.append(Token('STRING', ''.join(buf), start_line, start_col))
+            tokens.append(Token('ISTRING', ''.join(raw), start_line, start_col))
             continue
         if c.isalpha() or c == '_':
             m = re.match(r'[A-Za-z_][A-Za-z0-9_]*', src[i:])
@@ -248,6 +307,11 @@ class FloatLit(Node):
 class StrLit(Node):
     value: str = ''
 
+
+@dataclass
+class InterpStr(Node):
+    """\"...{expr}...\" desugars to a concat tree of literal and expr parts."""
+    parts: list = field(default_factory=list)  # ('lit', str) | ('expr', Node)
 
 @dataclass
 class BoolLit(Node):
@@ -993,6 +1057,9 @@ class Parser:
         if tok.kind == 'STRING':
             self.next()
             return StrLit(tok.line, tok.col, value=tok.text)
+        if tok.kind == 'ISTRING':
+            self.next()
+            return self._desugar_interp(tok)
         if tok.kind == 'KW_TRUE':
             self.next()
             return BoolLit(tok.line, tok.col, value=True)
@@ -1037,6 +1104,53 @@ class Parser:
             self.expect('RPAREN')
             return expr
         raise PoetError(f'unexpected {describe(tok)}', self.file, tok.line, tok.col, 'parse')
+
+    def _desugar_interp(self, tok):
+        """Split an ISTRING token into literal and {expr} parts, then build a
+        right-leaning concat tree: ((lit + expr) + lit) ... All concatenation
+        is via '+', which the analyzer already checks must have String on one
+        side; the desugar inserts str() around non-string holes."""
+        raw = tok.text
+        parts = []
+        buf = []
+        i = 0
+        n = len(raw)
+        while i < n:
+            ch = raw[i]
+            if ch == '\\' and i + 1 < n:
+                nxt = raw[i + 1]
+                if nxt not in ESCAPES:
+                    raise PoetError(f'invalid escape \\{nxt}', self.file, tok.line, tok.col, 'lex')
+                buf.append(ESCAPES[nxt])
+                i += 2
+                continue
+            if ch == '{':
+                if buf:
+                    parts.append(('lit', ''.join(buf)))
+                    buf = []
+                expr_src = raw[i + 1:raw.index('}', i)]
+                expr_toks = lex(expr_src, f'<interpolation at {tok.line}:{tok.col}>')
+                if not any(t.kind != 'EOF' for t in expr_toks):
+                    raise PoetError('empty { } interpolation', self.file, tok.line, tok.col, 'parse')
+                sub = Parser(expr_toks, self.file)
+                expr = sub.parse_expression()
+                rest = [t for t in sub.tokens[sub.i:] if t.kind != 'EOF']
+                if rest:
+                    raise PoetError('invalid expression in { } interpolation', self.file, tok.line, tok.col, 'parse')
+                parts.append(('expr', expr))
+                i = raw.index('}', i) + 1
+                continue
+            buf.append(ch)
+            i += 1
+        if buf:
+            parts.append(('lit', ''.join(buf)))
+        if not parts:
+            return StrLit(tok.line, tok.col, value='')
+        if len(parts) == 1 and parts[0][0] == 'lit':
+            return StrLit(tok.line, tok.col, value=parts[0][1])
+        node = InterpStr(tok.line, tok.col)
+        node.parts = parts
+        return node
 
 
 # ---------------------------------------------------------------------------
@@ -1363,6 +1477,11 @@ class Analyzer:
             self._collect_calls(expr.then, env, sites)
             self._collect_calls(expr.else_, env, sites)
             return
+        if isinstance(expr, InterpStr):
+            for kind, part in expr.parts:
+                if kind == 'expr':
+                    self._collect_calls(part, env, sites)
+            return
         if isinstance(expr, ListLit):
             for it in expr.items:
                 self._collect_calls(it, env, sites)
@@ -1421,6 +1540,10 @@ class Analyzer:
                     walk(node.operand)
                 elif isinstance(node, Ternary):
                     walk(node.cond); walk(node.then); walk(node.else_)
+                elif isinstance(node, InterpStr):
+                    for kind, part in node.parts:
+                        if kind == 'expr':
+                            walk(part)
                 elif isinstance(node, ListLit):
                     for it in node.items:
                         walk(it)
@@ -1614,6 +1737,12 @@ class Analyzer:
             self._retype_calls_expr(node.cond, scope)
             self._retype_calls_expr(node.then, scope)
             self._retype_calls_expr(node.else_, scope)
+            return
+        if isinstance(node, InterpStr):
+            for kind, part in node.parts:
+                if kind == 'expr':
+                    self._retype_calls_expr(part, scope)
+            self._check_interp_str(node, scope, strict=True)
             return
         if isinstance(node, ListLit):
             for it in node.items:
@@ -1858,6 +1987,22 @@ class Analyzer:
             else:
                 node._const_value = node.left.value * node.right.value
 
+    def _check_interp_str(self, node, scope, strict=False):
+        """Validate an InterpStr: every hole must be a scalar the str() builtin
+        accepts (Int, Float, String, Bool). The first analysis pass runs with
+        strict=False because user-function return types are only known after
+        inference; the retype pass re-runs this with strict=True so a hole that
+        is still Any/Void/List/struct is rejected before codegen."""
+        for kind, part in node.parts:
+            if kind == 'expr':
+                ty = self.type_check_expr(part, scope)
+                if ty.kind not in ('Int', 'Float', 'String', 'Bool') and not (
+                        not strict and ty.kind == 'Any'):
+                    raise PoetError(
+                        f"string interpolation '{{...}}' expects Int, Float, String or Bool "
+                        f'(got {ty})', self.file, node.line, node.col, 'semantic')
+        return STRING
+
     def _type_check_expr_inner(self, node, scope):
         if isinstance(node, IntLit):
             return INT
@@ -1865,6 +2010,8 @@ class Analyzer:
             return FLOAT
         if isinstance(node, StrLit):
             return STRING
+        if isinstance(node, InterpStr):
+            return self._check_interp_str(node, scope)
         if isinstance(node, BoolLit):
             return BOOL
         if isinstance(node, ListLit):
@@ -2680,6 +2827,15 @@ class Analyzer:
             return node.value
         if isinstance(node, StrLit):
             return node.value
+        if isinstance(node, InterpStr):
+            out = ''
+            for kind, part in node.parts:
+                if kind == 'lit':
+                    out += part
+                else:
+                    v = self.eval_const(part, env, depth + 1)
+                    out += str(v) if not isinstance(v, str) else v
+            return out
         if isinstance(node, BoolLit):
             return node.value
         if isinstance(node, ListLit):
@@ -2913,7 +3069,7 @@ static char* poet_str_concat(const char* a, const char* b) {
     memcpy(dst, a, la);
     memcpy(dst + la, b, lb);
     dst[la + lb] = 0;
-    poet_strbuf_len += la + lb;
+    poet_strbuf_len += la + lb + 1;
     return dst;
 }
 
@@ -3169,7 +3325,7 @@ static const char* poet_str_slice(const char* s, long long start, long long end)
     char* dst = poet_strbuf + poet_strbuf_len;
     memcpy(dst, s + start, (size_t)(end - start));
     dst[end - start] = 0;
-    poet_strbuf_len += (size_t)(end - start);
+    poet_strbuf_len += (size_t)(end - start) + 1;
     return dst;
 }
 
@@ -3207,7 +3363,7 @@ static char* poet_str_from_i128(__int128 v) {
         dst[w++] = tmp[--pos];
     }
     dst[w] = 0;
-    poet_strbuf_len += w;
+    poet_strbuf_len += w + 1;
     return dst;
 }
 
@@ -3219,7 +3375,7 @@ static char* poet_str_from_float(double v) {
     char* dst = poet_strbuf + poet_strbuf_len;
     snprintf(dst, 40, "%g", v);
     size_t n = strlen(dst);
-    poet_strbuf_len += n;
+    poet_strbuf_len += n + 1;
     return dst;
 }
 
@@ -3234,7 +3390,7 @@ static char* poet_str_from_bool(int v) {
     } else {
         memcpy(dst, "false", 6);
     }
-    poet_strbuf_len += v ? 4 : 5;
+    poet_strbuf_len += v ? 5 : 6;
     return dst;
 }
 
@@ -3958,6 +4114,33 @@ class Codegen:
             self.emit_statement(st)
 
     # -- expressions --
+    def _c_string_lit(self, s):
+        return ('"' + (s.replace('\\', '\\\\').replace('"', '\\"')
+                       .replace('\n', '\\n').replace('\t', '\\t').replace('\r', '\\r')) + '"')
+
+    def _interp_c(self, node):
+        """Codegen for InterpStr: literal parts as C string literals, holes
+        via the same conversions the str() builtin uses (i128 -> decimal,
+        double, bool, string passes through), joined with poet_str_concat."""
+        acc = None
+        for kind, part in node.parts:
+            if kind == 'lit':
+                c = self._c_string_lit(part)
+            else:
+                pc = self.expr_c(part)
+                ty = getattr(part, '_ty', None)
+                k = ty.kind if ty is not None else 'Int'
+                if k == 'String':
+                    c = pc
+                elif k == 'Float':
+                    c = f'poet_str_from_float({pc})'
+                elif k == 'Bool':
+                    c = f'poet_str_from_bool({pc})'
+                else:
+                    c = f'poet_str_from_i128({pc})'
+            acc = c if acc is None else f'poet_str_concat({acc}, {c})'
+        return acc
+
     def expr_c(self, node):
         if isinstance(node, IntLit):
             return f'{node.value}LL'
@@ -4008,6 +4191,8 @@ class Codegen:
             if node.op == '!':
                 return f'(!({self.expr_c(node.operand)}))'
             return f'(-({self.expr_c(node.operand)}))'
+        if isinstance(node, InterpStr):
+            return self._interp_c(node)
         if isinstance(node, Binary):
             l = self.expr_c(node.left)
             r = self.expr_c(node.right)

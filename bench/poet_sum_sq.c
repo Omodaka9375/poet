@@ -59,7 +59,7 @@ static char* poet_str_concat(const char* a, const char* b) {
     memcpy(dst, a, la);
     memcpy(dst + la, b, lb);
     dst[la + lb] = 0;
-    poet_strbuf_len += la + lb;
+    poet_strbuf_len += la + lb + 1;
     return dst;
 }
 
@@ -315,7 +315,7 @@ static const char* poet_str_slice(const char* s, long long start, long long end)
     char* dst = poet_strbuf + poet_strbuf_len;
     memcpy(dst, s + start, (size_t)(end - start));
     dst[end - start] = 0;
-    poet_strbuf_len += (size_t)(end - start);
+    poet_strbuf_len += (size_t)(end - start) + 1;
     return dst;
 }
 
@@ -353,7 +353,7 @@ static char* poet_str_from_i128(__int128 v) {
         dst[w++] = tmp[--pos];
     }
     dst[w] = 0;
-    poet_strbuf_len += w;
+    poet_strbuf_len += w + 1;
     return dst;
 }
 
@@ -365,7 +365,7 @@ static char* poet_str_from_float(double v) {
     char* dst = poet_strbuf + poet_strbuf_len;
     snprintf(dst, 40, "%g", v);
     size_t n = strlen(dst);
-    poet_strbuf_len += n;
+    poet_strbuf_len += n + 1;
     return dst;
 }
 
@@ -380,7 +380,7 @@ static char* poet_str_from_bool(int v) {
     } else {
         memcpy(dst, "false", 6);
     }
-    poet_strbuf_len += v ? 4 : 5;
+    poet_strbuf_len += v ? 5 : 6;
     return dst;
 }
 
