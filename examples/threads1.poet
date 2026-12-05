@@ -1,0 +1,16 @@
+pure double_: x >
+  x * 2;
+>;
+
+pure add: a, b >
+  a + b;
+>;
+
+nums: (1, 2, 3, 4, 5);
+
+doubled: pmap(double_, nums);
+log(doubled[0]);
+log(doubled[4]);
+
+total: preduce(add, nums);
+log(total);

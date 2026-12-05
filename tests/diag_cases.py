@@ -151,6 +151,17 @@ CASES = [
     ('P1015', 'log((1, 2));\n', {}),
     ('P1016', 'log(str((1, 2)));\n', {}),
     ('P1017', 's: "abc";\nlog(slice(s, 0, "x"));\n', {}),
+    ('P1016', 'log(str((1, 2)));\n', {}),
+
+    # ---- concurrency ----
+    ('P1203', 'h: spawn nope(1);\n', {}),
+    ('P1204', 'g: 1;\nf: x >\n  log(g + x);\n>;\nh: spawn f(1);\n', {}),
+    ('P1205', 'h: join(1);\n', {}),
+    ('P1206', 'pmap(1, (1, 2));\n', {}),
+    ('P1207', 'f: x >\n  log(x);\n>;\ny: pmap(f, (1, 2));\n', {}),
+    ('P1208', 'pure f: x >\n  x;\n>;\ny: pmap(f, 5);\n', {}),
+    ('P1210', 'pure f: x >\n  x * 0.5;\n>;\ny: pmap(f, (1, 2));\n', {}),
+    ('P1212', 'preduce(1, (1, 2));\n', {}),
 ]
 
 # P0201 and friends are covered; also assert the internal codes exist.

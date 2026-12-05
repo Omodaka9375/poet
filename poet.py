@@ -116,6 +116,7 @@ KEYWORDS = {
     'struct': 'KW_STRUCT', 'break': 'KW_BREAK', 'continue': 'KW_CONTINUE',
     'elif': 'KW_ELIF', 'switch': 'KW_SWITCH', 'case': 'KW_CASE',
     'pub': 'KW_PUB',
+    'spawn': 'KW_SPAWN',
 }
 
 ESCAPES = {'n': '\n', 't': '\t', '"': '"', '\\': '\\', 'r': '\r', '{': '{', '}': '}', '$': '$'}
@@ -397,6 +398,11 @@ class Ternary(Node):
 
 
 @dataclass
+class SpawnExpr(Node):
+    fn: str = ''
+    args: list = field(default_factory=list)
+
+
 class VarDecl(Node):
     name: str = ''
     static: bool = False
@@ -721,6 +727,18 @@ class Parser:
             return self.parse_function_decl(pure=True)
         if tok.kind == 'KW_STRUCT':
             return self.parse_struct_decl()
+        if tok.kind == 'KW_SPAWN':
+            self.next()
+            fn_tok = self.expect('IDENT', 'a function name')
+            self.expect('LPAREN')
+            args = []
+            if not self.check('RPAREN'):
+                args.append(self.parse_expression())
+                while self.check('COMMA'):
+                    self.next()
+                    args.append(self.parse_expression())
+            self.expect('RPAREN')
+            return SpawnExpr(tok.line, tok.col, fn=fn_tok.text, args=args)
         if tok.kind == 'KW_IF':
             return self.parse_if_or_ternary()
         if tok.kind == 'KW_FOR':
@@ -1081,6 +1099,18 @@ class Parser:
             return Name(tok.line, tok.col, name=tok.text)
         if tok.kind == 'KW_IF':
             return self.parse_ternary()
+        if tok.kind == 'KW_SPAWN':
+            self.next()
+            fn_tok = self.expect('IDENT', 'a function name')
+            self.expect('LPAREN')
+            args = []
+            if not self.check('RPAREN'):
+                args.append(self.parse_expression())
+                while self.check('COMMA'):
+                    self.next()
+                    args.append(self.parse_expression())
+            self.expect('RPAREN')
+            return SpawnExpr(tok.line, tok.col, fn=fn_tok.text, args=args)
         if tok.kind == 'LPAREN':
             if self.peek(1).kind == 'RPAREN':
                 self.next()
@@ -1169,7 +1199,6 @@ class Ty:
 
     def is_numeric(self):
         return self.kind in ('Int', 'Float')
-
     def is_void(self):
         return self.kind == 'Void'
 
@@ -1180,6 +1209,7 @@ FLOAT = Ty('Float')
 STRING = Ty('String')
 BOOL = Ty('Bool')
 VOID = Ty('Void')
+HANDLE = Ty('Handle')
 ANY = Ty('Any')
 
 
@@ -1296,7 +1326,8 @@ def c_name(name):
 BUILTINS_PURE = {'len', 'range', 'str', 'find', 'slice',
                  'ok', 'fail', 'unwrap', 'is_ok', 'err_of'}
 BUILTINS_MUTATORS = {'push', 'pop', 'insert', 'remove'}
-BUILTINS_ALL = {'log', 'len', 'range', 'str', 'find', 'slice'} | BUILTINS_MUTATORS
+BUILTINS_THREADS = {'spawn', 'join', 'pmap', 'preduce'}
+BUILTINS_ALL = {'log', 'len', 'range', 'str', 'find', 'slice'} | BUILTINS_MUTATORS | BUILTINS_THREADS
 
 
 class Analyzer:
@@ -1415,6 +1446,7 @@ class Analyzer:
                 self.structs[node.name] = node
 
         top_scope = Scope()
+        self._top_scope = top_scope
 
         # declare every top-level var in the scope (order-free declarations)
         for name, node in self.top_vars.items():
@@ -1447,6 +1479,7 @@ class Analyzer:
 
         # functions: collect call sites, infer param types, check bodies
         self._infer_and_check_functions(top_scope)
+        self._check_spawn_isolation()
 
         # purity
         self._check_purity()
@@ -1457,6 +1490,14 @@ class Analyzer:
 
     # -- call-site collection and function checking --
     def _collect_calls(self, expr, env, sites):
+        if isinstance(expr, SpawnExpr):
+            fn = self.functions.get(expr.fn)
+            if fn is not None:
+                sites.setdefault(expr.fn, []).append(
+                    [self.type_check_expr(a, env) for a in expr.args])
+            for a in expr.args:
+                self._collect_calls(a, env, sites)
+            return
         if isinstance(expr, Call):
             if expr.func not in BUILTINS_ALL:
                 if expr.func in self.functions:
@@ -1510,6 +1551,190 @@ class Analyzer:
             self._collect_calls(stmt.cond, env, sites)
             for st in stmt.body:
                 self._collect_calls_stmt(st, env, sites)
+
+    def _check_thread_kernels(self):
+        """After return types are inferred, reject pmap/preduce uses whose
+        function results the current C kernels cannot produce."""
+
+        def check_expr(e):
+            if isinstance(e, Call) and e.func == 'pmap':
+                fn = self.functions.get(e.args[0].name) \
+                    if isinstance(e.args[0], Name) else None
+                if fn is not None and fn.return_ty is not None \
+                        and fn.return_ty.kind not in ('Int', 'Any'):
+                    raise PoetError(
+                        f'pmap() over a list of suffix {fn.return_ty} '
+                        f'returning {fn.return_ty} is not supported yet '
+                        '(only Int lists of Int functions)',
+                        e.line, e.col, 'semantic')
+                for a in e.args:
+                    check_expr(a)
+            elif isinstance(e, Binary):
+                check_expr(e.left); check_expr(e.right)
+            elif isinstance(e, Unary):
+                check_expr(e.operand)
+            elif isinstance(e, Ternary):
+                check_expr(e.cond); check_expr(e.then); check_expr(e.else_)
+            elif isinstance(e, ListLit):
+                for it in e.items:
+                    check_expr(it)
+            elif isinstance(e, Index):
+                check_expr(e.base); check_expr(e.index)
+            elif isinstance(e, InterpStr):
+                for kind, p in e.parts:
+                    if kind == 'expr':
+                        check_expr(p)
+
+        def check_stmt(s):
+            if isinstance(s, VarDecl) and s.value is not None:
+                check_expr(s.value)
+            elif isinstance(s, ConstDecl):
+                check_expr(s.value)
+            elif isinstance(s, ExprStmt):
+                check_expr(s.expr)
+            elif isinstance(s, ReturnStmt) and s.value is not None:
+                check_expr(s.value)
+            elif isinstance(s, IfStmt):
+                check_expr(s.cond)
+                for st in s.then_block:
+                    check_stmt(st)
+                for st in s.else_block:
+                    check_stmt(st)
+            elif isinstance(s, ForStmt):
+                check_expr(s.iterable)
+                for st in s.body:
+                    check_stmt(st)
+            elif isinstance(s, WhileStmt):
+                check_expr(s.cond)
+                for st in s.body:
+                    check_stmt(st)
+
+        for node in self.program:
+            check_stmt(node)
+
+    def _check_spawn_isolation(self):
+        """A spawned task may not read or write globals: it runs on another
+        thread while the parent mutates them. Deep-copied arguments and its
+        own locals are the only state it may touch."""
+        found = []
+        for node in self.program:
+            if isinstance(node, (VarDecl, ConstDecl)) and node.value is not None:
+                self._spawn_walk_expr(node.value, found)
+            elif isinstance(node, ExprStmt):
+                self._spawn_walk_expr(node.expr, found)
+            if found:
+                raise PoetError(
+                    f"spawned task '{found[0]}' reads or writes a global; "
+                    'tasks receive only deep-copied arguments and cannot '
+                    'touch shared state',
+                    node.line, node.col, 'semantic')
+
+    def _spawn_walk_stmt(self, st, found):
+        if isinstance(st, ExprStmt):
+            self._spawn_walk_expr(st.expr, found)
+        elif isinstance(st, VarDecl) and st.value is not None:
+            self._spawn_walk_expr(st.value, found)
+        elif isinstance(st, IfStmt):
+            self._spawn_walk_expr(st.cond, found)
+            for s in st.then_block:
+                self._spawn_walk_stmt(s, found)
+            for s in st.else_block:
+                self._spawn_walk_stmt(s, found)
+        elif isinstance(st, ForStmt):
+            self._spawn_walk_expr(st.iterable, found)
+            for s in st.body:
+                self._spawn_walk_stmt(s, found)
+        elif isinstance(st, WhileStmt):
+            self._spawn_walk_expr(st.cond, found)
+            for s in st.body:
+                self._spawn_walk_stmt(s, found)
+        elif isinstance(st, ReturnStmt):
+            if st.value is not None:
+                self._spawn_walk_expr(st.value, found)
+
+    def _spawn_walk_expr(self, e, found):
+        if isinstance(e, SpawnExpr):
+            fn = self.functions.get(e.fn)
+            if fn is not None:
+                for st in fn.node.body:
+                    self._collect_global_uses(st, fn, found)
+            for a in e.args:
+                self._spawn_walk_expr(a, found)
+            return
+        if isinstance(e, Call) and e.func == 'spawn':
+            fn_name = e.args[0].name if isinstance(e.args[0], Name) else None
+            fn = self.functions.get(fn_name) if fn_name else None
+            if fn is not None:
+                for st in fn.node.body:
+                    self._collect_global_uses(st, fn, found)
+            for a in e.args[1:]:
+                self._spawn_walk_expr(a, found)
+            return
+        for child in self._child_exprs(e):
+            self._spawn_walk_expr(child, found)
+
+    def _child_exprs(self, e):
+        if isinstance(e, Binary):
+            return [e.left, e.right]
+        if isinstance(e, Unary):
+            return [e.operand]
+        if isinstance(e, Ternary):
+            return [e.cond, e.then, e.else_]
+        if isinstance(e, Call):
+            return list(e.args)
+        if isinstance(e, ListLit):
+            return list(e.items)
+        if isinstance(e, Index):
+            return [e.base, e.index]
+        if isinstance(e, Member):
+            return [e.obj]
+        if isinstance(e, Unary) or isinstance(e, StructInit):
+            return list(e.values) if isinstance(e, StructInit) else [e.operand]
+        if isinstance(e, InterpStr):
+            return [p for kind, p in e.parts if kind == 'expr']
+        if isinstance(e, SpawnExpr):
+            return list(e.args)
+        return []
+
+    def _stmt_children(self, node):
+        if isinstance(node, VarDecl):
+            return []
+        return []
+
+    def _collect_global_uses(self, st, fn, found):
+        """Record spawned function names whose bodies use top-level vars."""
+        if isinstance(st, ExprStmt):
+            self._gu_expr(st.expr, fn, found)
+        elif isinstance(st, VarDecl):
+            if st.value is not None:
+                self._gu_expr(st.value, fn, found)
+        elif isinstance(st, ReturnStmt):
+            if st.value is not None:
+                self._gu_expr(st.value, fn, found)
+        elif isinstance(st, IfStmt):
+            self._gu_expr(st.cond, fn, found)
+            for s in st.then_block:
+                self._collect_global_uses(s, fn, found)
+            for s in st.else_block:
+                self._collect_global_uses(s, fn, found)
+        elif isinstance(st, ForStmt):
+            self._gu_expr(st.iterable, fn, found)
+            for s in st.body:
+                self._collect_global_uses(s, fn, found)
+        elif isinstance(st, WhileStmt):
+            self._gu_expr(st.cond, fn, found)
+            for s in st.body:
+                self._collect_global_uses(s, fn, found)
+
+    def _gu_expr(self, e, fn, found):
+        if isinstance(e, Name):
+            if e.name in self.top_vars and \
+                    not any(p.name == e.name for p in fn.params):
+                if fn.name not in found:
+                    found.append(fn.name)
+            return
+        for child in self._child_exprs(e):
+            self._gu_expr(child, fn, found)
 
     def _infer_and_check_functions(self, top_scope):
         sites = {}
@@ -1669,6 +1894,7 @@ class Analyzer:
 
         # re-type user calls now that every return type is known
         self._retype_calls_stmt_all(self.program, top_scope)
+        self._check_thread_kernels()
         # propagate re-typed initializers to their variables. Join, do not
         # overwrite: an empty-list initializer re-types as List<Any> and must
         # not erase the element type already refined by push/insert (an empty
@@ -1725,6 +1951,15 @@ class Analyzer:
             fn = self.functions.get(node.func)
             if fn is not None and fn.return_ty is not None:
                 node._ty = fn.return_ty
+            if node.func == 'join' and len(node.args) == 1:
+                spawn_call = node.args[0]
+                sf = getattr(spawn_call, '_spawn_fn', None)
+                if sf is not None and sf.return_ty is not None:
+                    node._ty = sf.return_ty
+            return
+        if isinstance(node, SpawnExpr):
+            for a in node.args:
+                self._retype_calls_expr(a, scope)
             return
         if isinstance(node, Binary):
             self._retype_calls_expr(node.left, scope)
@@ -2342,6 +2577,8 @@ class Analyzer:
                 if not (a.is_numeric() or a.kind == 'Any') or not (b.is_numeric() or b.kind == 'Any'):
                     raise PoetError('range() expects numeric arguments', node.line, node.col, 'semantic')
                 return Ty('List', INT)
+            if node.func in BUILTINS_THREADS:
+                return self._thread_builtin_check(node, scope)
             if node.func in BUILTINS_MUTATORS:
                 if node.func == 'push':
                     if len(node.args) != 2:
@@ -2459,6 +2696,8 @@ class Analyzer:
                                     f"in call to '{node.func}'", node.line, node.col, 'semantic')
             node._arg_types = arg_types
             return fn.return_ty if fn.return_ty is not None else ANY
+        if isinstance(node, SpawnExpr):
+            return self._thread_spawn_check(node, scope)
         raise PoetError(f'unhandled expression {type(node).__name__}', node.line, node.col, 'semantic')
 
     def _func_arg_names(self, fname, arg_index):
@@ -2538,6 +2777,126 @@ class Analyzer:
         if elem.kind == 'Float' and vt.kind == 'Int':
             return True
         return False
+
+    def _thread_spawn_check(self, node, scope):
+        """Type-check a SpawnExpr (spawn fn(args) syntax)."""
+        fn = self.functions.get(node.fn)
+        if fn is None:
+            raise PoetError(f"spawn() of undefined function '{node.fn}'",
+                            node.line, node.col, 'semantic')
+        if len(node.args) != len(fn.params):
+            raise PoetError(
+                f"spawn() of '{node.fn}' expects {len(fn.params)} "
+                f'argument(s), got {len(node.args)}',
+                node.line, node.col, 'semantic')
+        for arg in node.args:
+            self.type_check_expr(arg, scope)
+        node._spawn_fn = fn
+        return HANDLE
+
+    def _thread_builtin_check(self, node, scope):
+        """Type-check the thread builtins.
+
+        spawn: arguments are deep-copied, so any type is allowed; the task
+        itself is checked separately (it may not touch globals).
+        join: takes a spawn handle, returns whatever the task returned.
+        pmap/preduce: take a pure function and a list, return a list/value.
+        """
+        if node.func == 'spawn':
+            if len(node.args) < 1:
+                raise PoetError('spawn() expects a function and its arguments',
+                                node.line, node.col, 'semantic')
+            fn = self.functions.get(node.args[0].name) \
+                if isinstance(node.args[0], Name) else None
+            if fn is None:
+                raise PoetError(
+                    "spawn() expects a function name as its first argument",
+                    node.line, node.col, 'semantic')
+            if len(node.args) - 1 != len(fn.params):
+                raise PoetError(
+                    f"spawn() of '{node.args[0].name}' expects "
+                    f'{len(fn.params)} argument(s), got {len(node.args) - 1}',
+                    node.line, node.col, 'semantic')
+            for arg in node.args[1:]:
+                self.type_check_expr(arg, scope)
+            node._spawn_fn = fn
+            return Ty('Handle')
+        if node.func == 'join':
+            if len(node.args) != 1:
+                raise PoetError('join() expects exactly 1 argument',
+                                node.line, node.col, 'semantic')
+            ht = self.type_check_expr(node.args[0], scope)
+            if ht.kind != 'Handle':
+                raise PoetError(f'join() expects a spawn handle (got {ht})',
+                                node.line, node.col, 'semantic')
+            spawn_call = node.args[0]
+            fn = getattr(spawn_call, '_spawn_fn', None)
+            if fn is not None and fn.return_ty is not None:
+                return fn.return_ty
+            # the task's return type is inferred later; retype pass fixes it
+            return ANY
+        if node.func == 'pmap':
+            if len(node.args) != 2:
+                raise PoetError('pmap() expects exactly 2 arguments',
+                                node.line, node.col, 'semantic')
+            at = self.type_check_expr(node.args[0], scope)
+            lt = self.type_check_expr(node.args[1], scope)
+            if at is None or at.kind != 'Func':
+                raise PoetError(
+                    "pmap() expects a pure function name as its first argument",
+                    node.line, node.col, 'semantic')
+            fname = at.element
+            fn = self.functions.get(fname) if fname else None
+            if fn is None:
+                raise PoetError(
+                    f"pmap() function '{fname}' is undefined",
+                    node.line, node.col, 'semantic')
+            if not fn.pure:
+                raise PoetError(
+                    f"function '{fname}' is not pure; pmap() runs it in "
+                    'parallel, so it must be pure',
+                    node.line, node.col, 'semantic')
+            if lt.kind != 'List' and lt.kind != 'Any':
+                raise PoetError(f'pmap() expects a list (got {lt})',
+                                node.line, node.col, 'semantic')
+            elem = lt.element if lt.element is not None else ANY
+            if lt.kind == 'List':
+                merged = join_types(elem, fn.return_ty if fn.return_ty else ANY)
+                if merged is None:
+                    raise PoetError(
+                        f"cannot map '{fname}' over a list of {elem}",
+                        node.line, node.col, 'semantic')
+            ret_ty = fn.return_ty if fn.return_ty else ANY
+            if ret_ty.kind not in ('Int', 'Any'):
+                raise PoetError(
+                    f'pmap() over a list of suffix {elem} returning {ret_ty} '
+                    'is not supported yet (only Int lists of Int functions)',
+                    node.line, node.col, 'semantic')
+            return Ty('List', ret_ty)
+        # preduce
+        if len(node.args) != 2:
+            raise PoetError('preduce() expects exactly 2 arguments',
+                            node.line, node.col, 'semantic')
+        at = self.type_check_expr(node.args[0], scope)
+        lt = self.type_check_expr(node.args[1], scope)
+        if at is None or at.kind != 'Func':
+            raise PoetError(
+                "preduce() expects a pure function name as its first argument",
+                node.line, node.col, 'semantic')
+        fname = at.element
+        fn = self.functions.get(fname) if fname else None
+        if fn is None:
+            raise PoetError(f"preduce() function '{fname}' is undefined",
+                            node.line, node.col, 'semantic')
+        if not fn.pure:
+            raise PoetError(
+                f"function '{fname}' is not pure; preduce() runs it in "
+                'parallel, so it must be pure',
+                node.line, node.col, 'semantic')
+        if lt.kind != 'List':
+            raise PoetError(f'preduce() expects a list (got {lt})',
+                            node.line, node.col, 'semantic')
+        return fn.return_ty if fn.return_ty is not None else ANY
 
     def _check_dynamic_target(self, name, what, node, scope):
         """Mutators work only on local dynamic lists."""
@@ -2741,7 +3100,8 @@ class Analyzer:
 
         def walk(node):
             if isinstance(node, Call):
-                if node.func == 'log' or node.func in BUILTINS_MUTATORS:
+                if node.func == 'log' or node.func in BUILTINS_MUTATORS \
+                        or node.func in BUILTINS_THREADS:
                     errors.append(f'it calls the non-pure builtin {node.func}()')
                 elif node.func not in BUILTINS_PURE:
                     fn2 = self.functions.get(node.func)
@@ -2914,7 +3274,7 @@ class Analyzer:
                 raise PoetError('range() is only valid as a for-in iterable', node.line, node.col, 'semantic')
             if node.func == 'log':
                 raise PoetError('log() cannot appear in a constant', node.line, node.col, 'semantic')
-            if node.func in BUILTINS_MUTATORS:
+            if node.func in BUILTINS_MUTATORS or node.func in BUILTINS_THREADS:
                 raise PoetError(f'{node.func}() cannot appear in a constant',
                                 node.line, node.col, 'semantic')
             if node.func == 'str':
@@ -3014,8 +3374,35 @@ C_RUNTIME = r'''#include <stdio.h>
 
 #define POET_STRBUF_SIZE 1048576
 
-static char poet_strbuf[POET_STRBUF_SIZE];
-static size_t poet_strbuf_len = 0;
+/* the scratch pool is thread-local: spawned tasks get their own pool, so
+   string temporaries are built without any locking. */
+#ifdef _WIN32
+#define POET_TLS __declspec(thread)
+#else
+#define POET_TLS __thread
+#endif
+
+static POET_TLS char poet_strbuf[POET_STRBUF_SIZE];
+static POET_TLS size_t poet_strbuf_len = 0;
+
+static char* poet_pool_alloc(size_t n) {
+    if (n + 1 > POET_STRBUF_SIZE - poet_strbuf_len) {
+        fprintf(stderr, "runtime error: string scratch buffer overflow\n");
+        exit(1);
+    }
+    char* dst = poet_strbuf + poet_strbuf_len;
+    poet_strbuf_len += n + 1;
+    return dst;
+}
+
+static char* poet_pool_write(const char* a, const char* b) {
+    size_t la = strlen(a), lb = strlen(b);
+    char* dst = poet_pool_alloc(la + lb);
+    memcpy(dst, a, la);
+    memcpy(dst + la, b, lb);
+    dst[la + lb] = 0;
+    return dst;
+}
 
 /* Result: value-or-error (no exceptions; checked by unwrap) */
 typedef struct { int ok; __int128 value; const char* err; } poet_res;
@@ -3060,17 +3447,7 @@ static void* poet_xrealloc(void* p, size_t n) {
 }
 
 static char* poet_str_concat(const char* a, const char* b) {
-    size_t la = strlen(a), lb = strlen(b);
-    if (la + lb + 1 > POET_STRBUF_SIZE - poet_strbuf_len) {
-        fprintf(stderr, "runtime error: string scratch buffer overflow\n");
-        exit(1);
-    }
-    char* dst = poet_strbuf + poet_strbuf_len;
-    memcpy(dst, a, la);
-    memcpy(dst + la, b, lb);
-    dst[la + lb] = 0;
-    poet_strbuf_len += la + lb + 1;
-    return dst;
+    return poet_pool_write(a, b);
 }
 
 static int poet_u128_shr1(unsigned __int128* v) {
@@ -3317,15 +3694,9 @@ static const char* poet_str_slice(const char* s, long long start, long long end)
     if (start < 0) start = 0;
     if (end > n) end = n;
     if (start > end) { start = end; }
-    size_t need = (size_t)(end - start) + 1;
-    if (need + 1 > POET_STRBUF_SIZE - poet_strbuf_len) {
-        fprintf(stderr, "runtime error: string scratch buffer overflow\n");
-        exit(1);
-    }
-    char* dst = poet_strbuf + poet_strbuf_len;
+    char* dst = poet_pool_alloc((size_t)(end - start));
     memcpy(dst, s + start, (size_t)(end - start));
     dst[end - start] = 0;
-    poet_strbuf_len += (size_t)(end - start) + 1;
     return dst;
 }
 
@@ -3350,12 +3721,8 @@ static char* poet_str_from_i128(__int128 v) {
         u /= 10;
     }
     need += (size_t)pos;
-    if (need + 1 > POET_STRBUF_SIZE - poet_strbuf_len) {
-        fprintf(stderr, "runtime error: string scratch buffer overflow\n");
-        exit(1);
-    }
-    char* dst = poet_strbuf + poet_strbuf_len;
     size_t w = 0;
+    char* dst = poet_pool_alloc(need);
     if (v < 0) {
         dst[w++] = '-';
     }
@@ -3363,34 +3730,25 @@ static char* poet_str_from_i128(__int128 v) {
         dst[w++] = tmp[--pos];
     }
     dst[w] = 0;
-    poet_strbuf_len += w + 1;
     return dst;
 }
 
 static char* poet_str_from_float(double v) {
-    if (POET_STRBUF_SIZE - poet_strbuf_len < 40) {
-        fprintf(stderr, "runtime error: string scratch buffer overflow\n");
-        exit(1);
-    }
-    char* dst = poet_strbuf + poet_strbuf_len;
-    snprintf(dst, 40, "%g", v);
-    size_t n = strlen(dst);
-    poet_strbuf_len += n + 1;
+    char buf[40];
+    snprintf(buf, 40, "%g", v);
+    size_t n = strlen(buf);
+    char* dst = poet_pool_alloc(n);
+    memcpy(dst, buf, n + 1);
     return dst;
 }
 
 static char* poet_str_from_bool(int v) {
-    if (POET_STRBUF_SIZE - poet_strbuf_len < 7) {
-        fprintf(stderr, "runtime error: string scratch buffer overflow\n");
-        exit(1);
-    }
-    char* dst = poet_strbuf + poet_strbuf_len;
+    char* dst = poet_pool_alloc(5);
     if (v) {
         memcpy(dst, "true", 5);
     } else {
         memcpy(dst, "false", 6);
     }
-    poet_strbuf_len += v ? 5 : 6;
     return dst;
 }
 
@@ -3420,6 +3778,179 @@ static void poet_log_float(double v) { printf("%g\n", v); }
 static void poet_log_bool(int v) { printf("%s\n", v ? "true" : "false"); }
 static void poet_log_str(const char* v) { printf("%s\n", v); }
 
+/* ---- concurrency: spawn/join (isolated tasks) and pmap/preduce (pure
+   parallel kernels). Tasks receive deep copies and cannot read globals,
+   so they cannot race; the scratch pool is thread-local. ---- */
+#if defined(_WIN32)
+#include <windows.h>
+typedef HANDLE poet_thread_t;
+#else
+#include <pthread.h>
+typedef pthread_t poet_thread_t;
+#endif
+
+typedef struct {
+    poet_thread_t t;
+    int joined;
+    int has_ret;
+    int is_list;
+    __int128 ri;
+    double rf;
+    const char* rs;
+    void* rl;
+} poet_h;
+
+typedef struct { void (*fn)(void*); void* arg; } poet_task;
+
+#if defined(_WIN32)
+static DWORD WINAPI poet_task_tramp(LPVOID p) {
+#else
+static void* poet_task_tramp(void* p) {
+#endif
+    poet_task t = *(poet_task*)p;
+    free(p);
+    t.fn(t.arg);
+#if defined(_WIN32)
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
+static poet_h* poet_spawn_run(void (*fn)(void*), void* arg) {
+    poet_h* h = (poet_h*)poet_xmalloc(sizeof(poet_h));
+    memset(h, 0, sizeof(*h));
+    poet_task* tp = (poet_task*)poet_xmalloc(sizeof(poet_task));
+    tp->fn = fn;
+    tp->arg = arg;
+#if defined(_WIN32)
+    h->t = CreateThread(NULL, 0, poet_task_tramp, tp, 0, NULL);
+    if (h->t == NULL) {
+        fprintf(stderr, "runtime error: spawn failed\n");
+        exit(1);
+    }
+#else
+    if (pthread_create(&h->t, NULL, poet_task_tramp, tp) != 0) {
+        fprintf(stderr, "runtime error: spawn failed\n");
+        exit(1);
+    }
+#endif
+    return h;
+}
+
+static void poet_join_common(poet_h* h) {
+    if (h->joined) {
+        return;
+    }
+#if defined(_WIN32)
+    WaitForSingleObject(h->t, INFINITE);
+    CloseHandle(h->t);
+#else
+    pthread_join(h->t, NULL);
+#endif
+    h->joined = 1;
+}
+
+static void poet_join_v(poet_h* h) { poet_join_common(h); }
+static __int128 poet_join_i(poet_h* h) { poet_join_common(h); return h->ri; }
+static double poet_join_f(poet_h* h) { poet_join_common(h); return h->rf; }
+static int poet_join_b(poet_h* h) { poet_join_common(h); return (int)h->ri; }
+static const char* poet_join_s(poet_h* h) { poet_join_common(h); return h->rs; }
+static void* poet_join_l(poet_h* h) { poet_join_common(h); return h->rl; }
+
+static void poet_store_ret_i(poet_h* h, __int128 v) { h->ri = v; h->has_ret = 1; }
+static void poet_store_ret_f(poet_h* h, double v) { h->rf = v; h->has_ret = 1; }
+static void poet_store_ret_b(poet_h* h, int v) { h->ri = (__int128)v; h->has_ret = 1; }
+static void poet_store_ret_s(poet_h* h, const char* v) { h->rs = v; h->has_ret = 1; }
+static void poet_store_ret_l(poet_h* h, void* header, size_t size) {
+    void* copy = poet_xmalloc(size);
+    memcpy(copy, header, size);
+    h->rl = copy;
+    h->is_list = 1;
+}
+
+static void* poet_spawn_copy_args(void* src, size_t size) {
+    void* dst = poet_xmalloc(size);
+    memcpy(dst, src, size);
+    return dst;
+}
+
+/* ---- pmap/preduce cell: one element job's input and result ---- */
+typedef struct {
+    void* list;          /* source list header (poet_l*) */
+    long long index;     /* element index */
+    void* out_list;      /* destination list header (result elem kind) */
+    __int128 ri;
+    double rf;
+    const char* rs;
+} poet_pm_cell;
+
+/* pmap with an Int-returning pure function over an Int list */
+typedef struct {
+    const __int128* data;
+    long long len;
+    __int128* out;
+    __int128 (*f)(__int128);
+} poet_pmap_ii_args;
+
+#if defined(_WIN32)
+static DWORD WINAPI poet_pmap_ii_run(LPVOID p) {
+#else
+static void* poet_pmap_ii_run(void* p) {
+#endif
+    poet_pmap_ii_args* a = (poet_pmap_ii_args*)p;
+    for (long long i = 0; i < a->len; ++i) {
+        a->out[i] = a->f(a->data[i]);
+    }
+    free(a);
+#if defined(_WIN32)
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
+static poet_li poet_pmap_ii(void (*unused)(void*), poet_li* src,
+                            __int128 (*f)(__int128)) {
+    (void)unused;
+    poet_li out;
+    out.len = src->len;
+    out.cap = src->len > 0 ? src->len : 4;
+    out.data = poet_xmalloc((size_t)out.cap * sizeof(__int128));
+    poet_pmap_ii_args* a = (poet_pmap_ii_args*)poet_xmalloc(sizeof(*a));
+    a->data = src->data;
+    a->len = src->len;
+    a->out = out.data;
+    a->f = f;
+#if defined(_WIN32)
+    HANDLE t = CreateThread(NULL, 0, poet_pmap_ii_run, a, 0, NULL);
+    if (t == NULL) { fprintf(stderr, "runtime error: pmap failed\n"); exit(1); }
+    WaitForSingleObject(t, INFINITE);
+    CloseHandle(t);
+#else
+    pthread_t t;
+    if (pthread_create(&t, NULL, poet_pmap_ii_run, a) != 0) {
+        fprintf(stderr, "runtime error: pmap failed\n"); exit(1);
+    }
+    pthread_join(t, NULL);
+#endif
+    return out;
+}
+
+/* preduce with an Int-returning pure function over an Int list */
+static __int128 poet_preduce_ii(__int128 (*f)(__int128, __int128),
+                                poet_li* src) {
+    if (src->len == 0) {
+        fprintf(stderr, "runtime error: preduce of an empty list\n");
+        exit(1);
+    }
+    __int128 acc = src->data[0];
+    for (long long i = 1; i < src->len; ++i) {
+        acc = f(acc, src->data[i]);
+    }
+    return acc;
+}
+
 '''
 
 
@@ -3431,6 +3962,9 @@ class Codegen:
         self.indent = 0
         self.current_function = None
         self.temp_n = 0
+        self._pmap_fns = set()
+        self._preduce_fns = set()
+        self._spawn_defs = []
 
     def _list_len_of(self, name, ty):
         if ty is None or ty.kind != 'List':
@@ -3558,6 +4092,8 @@ class Codegen:
             return f'poet_s_{ty.element}'
         if ty.kind == 'Result':
             return 'poet_res'
+        if ty.kind == 'Handle':
+            return 'poet_h*'
         if ty.kind == 'Func':
             target = ty.element
             tfn = self.a.functions.get(target) if target else None
@@ -3581,6 +4117,8 @@ class Codegen:
             return '""'
         if ty.kind == 'Bool':
             return '0'
+        if ty.kind == 'Handle':
+            return 'NULL'
         return '0'
 
     def c_literal_for(self, v):
@@ -3669,9 +4207,76 @@ class Codegen:
                 else self.c_default(ty))
         self.line(f'{name} = {init};')
 
+    def _scan_thread_kernels(self, program):
+        """Pre-scan for pmap/preduce function names so adapters can be
+        emitted before main (which uses them)."""
+        def scan_expr(e):
+            if e is None:
+                return
+            if isinstance(e, Call):
+                if e.func == 'pmap' and isinstance(e.args[0], Name):
+                    self._pmap_fns.add(e.args[0].name)
+                if e.func == 'preduce' and isinstance(e.args[0], Name):
+                    self._preduce_fns.add(e.args[0].name)
+                for a in e.args:
+                    scan_expr(a)
+            elif isinstance(e, Binary):
+                scan_expr(e.left); scan_expr(e.right)
+            elif isinstance(e, Unary):
+                scan_expr(e.operand)
+            elif isinstance(e, Ternary):
+                scan_expr(e.cond); scan_expr(e.then); scan_expr(e.else_)
+            elif isinstance(e, InterpStr):
+                for kind, p in e.parts:
+                    if kind == 'expr':
+                        scan_expr(p)
+            elif isinstance(e, ListLit):
+                for it in e.items:
+                    scan_expr(it)
+            elif isinstance(e, Index):
+                scan_expr(e.base); scan_expr(e.index)
+            elif isinstance(e, Member):
+                scan_expr(e.obj)
+            elif isinstance(e, SpawnExpr):
+                for a in e.args:
+                    scan_expr(a)
+
+        def scan_stmt(s):
+            if isinstance(s, VarDecl):
+                if s.value is not None:
+                    scan_expr(s.value)
+            elif isinstance(s, ConstDecl):
+                scan_expr(s.value)
+            elif isinstance(s, ExprStmt):
+                scan_expr(s.expr)
+            elif isinstance(s, ReturnStmt):
+                if s.value is not None:
+                    scan_expr(s.value)
+            elif isinstance(s, IfStmt):
+                scan_expr(s.cond)
+                for st in s.then_block:
+                    scan_stmt(st)
+                for st in s.else_block:
+                    scan_stmt(st)
+            elif isinstance(s, ForStmt):
+                scan_expr(s.iterable)
+                for st in s.body:
+                    scan_stmt(st)
+            elif isinstance(s, WhileStmt):
+                scan_expr(s.cond)
+                for st in s.body:
+                    scan_stmt(st)
+
+        for node in program:
+            scan_stmt(node)
+        for fn in self.a.functions.values():
+            for st in fn.node.body:
+                scan_stmt(st)
+
     # -- program --
     def emit(self, program):
         self.out.append(C_RUNTIME)
+        self._scan_thread_kernels(program)
 
         # function-pointer typedefs
         seen = set()
@@ -3734,12 +4339,19 @@ class Codegen:
         # non-static globals: file-scope declarations, initialized in main
         self.emit_globals()
 
+        # pmap/preduce adapters for the kernels main will reference
+        self._emit_pmap_adapters()
+        if self._pmap_fns or self._preduce_fns:
+            self.line('')
+
         # functions
         for fn in self.a.functions.values():
             self.emit_function(fn)
             self.line('')
 
-        # main
+        # main; spawn entry points collected during main's generation are
+        # inserted before main afterwards (C needs them at file scope)
+        main_start = len(self.out)
         self.line('int main(void) {')
         self.indent = 1
 
@@ -3763,7 +4375,38 @@ class Codegen:
         self.line('return 0;')
         self.indent = 0
         self.line('}')
+        if self._spawn_defs:
+            self.out[main_start:main_start] = self._spawn_defs
+            self.out.insert(main_start + len(self._spawn_defs), '')
         return '\n'.join(self.out) + '\n'
+
+    def _emit_pmap_adapters(self):
+        """pmap/preduce adapters: emitted after main is fully generated so
+        the codegen knows which pure functions the kernels map over. They
+        are appended after main; C allows that since prototypes come from
+        the typedefs above."""
+        for fn in self.a.functions.values():
+            if not fn.pure:
+                continue
+            if fn.name not in self._pmap_fns and fn.name not in self._preduce_fns:
+                continue
+            # forward declaration so the adapter can call the real function
+            decl_ps = [self.ty_c(pt) for pt in fn.param_types]
+            self.line(f'static {self.ty_c(fn.return_ty if fn.return_ty is not None else VOID)} '
+                      f'{c_name(fn.name)}({", ".join(decl_ps)});')
+        for fn in self.a.functions.values():
+            if not fn.pure:
+                continue
+            if fn.name in self._pmap_fns:
+                self.line(f'static __int128 poet_map_fn_{c_name(fn.name)}(')
+                self.line(f'    __int128 v) {{')
+                self.line(f'    return {c_name(fn.name)}(v);')
+                self.line('}')
+            if fn.name in self._preduce_fns:
+                self.line(f'static __int128 poet_reduce_fn_{c_name(fn.name)}(')
+                self.line(f'    __int128 a, __int128 b) {{')
+                self.line(f'    return {c_name(fn.name)}(a, b);')
+                self.line('}')
 
     def _prepare_lazy_lists(self, program):
         """Kept for compatibility; dynamic lists need no lazy sizing."""
@@ -4168,6 +4811,12 @@ class Codegen:
         if isinstance(node, Member):
             obj = self.expr_c(node.obj)
             return f'({obj}).{c_name(node.field)}'
+        if isinstance(node, SpawnExpr):
+            spawn_fn = getattr(node, '_spawn_fn', None)
+            if spawn_fn is None:
+                raise PoetError('spawn target lost at codegen',
+                                node.line, node.col, 'semantic')
+            return self._emit_spawn(spawn_fn, node)
         if isinstance(node, Index):
             base = self.expr_c(node.base)
             idx = self.expr_c(node.index)
@@ -4283,6 +4932,68 @@ class Codegen:
                 if t.kind == 'Bool':
                     return f'poet_str_from_bool({a0})'
                 return f'poet_str_from_i128({a0})'
+            if node.func == 'spawn':
+                spawn_fn = getattr(node, '_spawn_fn', None)
+                if spawn_fn is None:
+                    raise PoetError('spawn target lost at codegen',
+                                    node.line, node.col, 'semantic')
+                return self._emit_spawn(spawn_fn, node)
+            if node.func == 'join':
+                rt = getattr(node, '_ty', None)
+                if rt is not None and rt.kind == 'List':
+                    sfx = self._list_suffix(rt)
+                    return (f'(*(({self._list_c_type(rt)}*)'
+                            f'poet_join_l({args[0]})))')
+                if rt is not None and rt.kind == 'Float':
+                    return f'poet_join_f({args[0]})'
+                if rt is not None and rt.kind == 'String':
+                    return f'poet_join_s({args[0]})'
+                if rt is not None and rt.kind == 'Bool':
+                    return f'poet_join_b({args[0]})'
+                return f'poet_join_i({args[0]})'
+            if node.func == 'pmap':
+                lt = getattr(node.args[1], '_ty', None)
+                sfx = self._list_suffix(lt) if lt is not None and lt.kind == 'List' else 'i'
+                rt = getattr(node, '_ty', None)
+                rsfx = self._list_suffix(rt) \
+                    if rt is not None and rt.kind == 'List' else sfx
+                fname = node.args[0].name \
+                    if isinstance(node.args[0], Name) else ''
+                self._pmap_fns.add(fname)
+                # param lists arrive as (ptr, len); build a temp header
+                a1 = node.args[1]
+                if isinstance(a1, Name) and self.current_function is not None \
+                        and any(p.name == a1.name
+                                for p in self.current_function.params):
+                    tmp = f'__pmap_arg_{c_name(a1.name)}'
+                    elem_c = '__int128' if sfx == 'i' else \
+                        ('double' if sfx == 'f' else 'const char*')
+                    self.out.insert(
+                        len(self.out),
+                        f'    poet_l{sfx} {tmp} = '
+                        f'{{ {c_name(a1.name)}_len, {c_name(a1.name)}_len, '
+                        f'({elem_c}*){c_name(a1.name)} }};')
+                    list_c = tmp
+                else:
+                    list_c = args[1]
+                return self._emit_pmap(fname, sfx, rsfx, list_c)
+            if node.func == 'preduce':
+                lt = getattr(node.args[1], '_ty', None)
+                sfx = self._list_suffix(lt)
+                fname = node.args[0].name \
+                    if isinstance(node.args[0], Name) else ''
+                self._preduce_fns.add(fname)
+                return self._emit_preduce(fname, sfx, args[1])
+            if node.func == 'pmap':
+                lt = getattr(node.args[1], '_ty', None)
+                sfx = self._list_suffix(lt)
+                rt = getattr(node, '_ty', None)
+                rsfx = self._list_suffix(rt) if rt is not None and rt.kind == 'List' else sfx
+                return f'poet_pmap_{rsfx}_{sfx}({args[0]}, &{args[1]})'
+            if node.func == 'preduce':
+                lt = getattr(node.args[1], '_ty', None)
+                sfx = self._list_suffix(lt)
+                return f'poet_preduce_{sfx}({args[0]}, &{args[1]})'
             if node.func == 'range':
                 raise PoetError('range() is only valid as a for-in iterable',
                                 node.line, node.col, 'semantic')
@@ -4323,6 +5034,126 @@ class Codegen:
             cname = node.func.replace('.', '__') if '.' in node.func else node.func
             return f'{c_name(cname)}({", ".join(args)})'
 
+    def _emit_spawn(self, fn, node):
+        # one spawn site: entry point + arg struct + spawn call. Tasks get
+        # deep copies (scalar by value, lists as their own headers, strings
+        # as immutable C pointers); the entry point calls the real function
+        # and stores its result in the ret cell that join() reads.
+        # Definitions are buffered and inserted at file scope before main.
+        self.temp_n += 1
+        n = self.temp_n
+        entry = f'poet_spawn_entry_{n}'
+        sname = f'poet_spawn_args_{n}'
+        ret_cell = f'poet_spawned_ret_{n}'
+        ret_c = self.c_return_type(fn)
+        defs = []
+
+        # arg struct definition
+        defs.append('typedef struct {')
+        for p, ty in zip(fn.params, fn.param_types):
+            if ty is not None and ty.kind == 'List':
+                sfx = self._list_suffix(ty)
+                defs.append(f'    poet_l{sfx} {c_name(p.name)};')
+            else:
+                defs.append(f'    {self.ty_c(ty)} {c_name(p.name)};')
+        defs.append(f'}} {sname};')
+        # the handle join() reads
+        defs.append(f'static poet_h* {ret_cell};')
+
+        # entry point: unpack args, call the real function, store the result
+        defs.append(f'static void {entry}(void* arg_) {{')
+        defs.append(f'    {sname}* a = ({sname}*)arg_;')
+        call_parts = []
+        for p, ty in zip(fn.params, fn.param_types):
+            if ty is not None and ty.kind == 'List':
+                call_parts.append(f'a->{c_name(p.name)}.data')
+                call_parts.append(f'a->{c_name(p.name)}.len')
+            else:
+                call_parts.append(f'a->{c_name(p.name)}')
+        call = f'{c_name(fn.name)}({", ".join(call_parts)})'
+        if ret_c == 'void':
+            defs.append(f'    {call};')
+        else:
+            rt = fn.return_ty
+            if rt is not None and rt.kind == 'List':
+                defs.append(f'    {self._list_c_type(rt)} r = {call};')
+                defs.append(f'    poet_store_ret_l({ret_cell}, &r, '
+                            f'sizeof({self._list_c_type(rt)}));')
+            elif rt is not None and rt.kind == 'Float':
+                defs.append(f'    {ret_c} r = {call};')
+                defs.append(f'    poet_store_ret_f({ret_cell}, r);')
+            elif rt is not None and rt.kind == 'Bool':
+                defs.append(f'    {ret_c} r = {call};')
+                defs.append(f'    poet_store_ret_b({ret_cell}, r);')
+            elif rt is not None and rt.kind == 'String':
+                defs.append(f'    {ret_c} r = {call};')
+                defs.append(f'    poet_store_ret_s({ret_cell}, r);')
+            else:
+                defs.append(f'    {ret_c} r = {call};')
+                defs.append(f'    poet_store_ret_i({ret_cell}, r);')
+        defs.append('}')
+        self._spawn_defs.extend(defs)
+        self._spawn_defs.append('')
+
+        # the spawn expression: a struct template filled with the argument
+        # values, heap-copied for the task, ret cell returned
+        parts = []
+        for p, ty, a_node in zip(fn.params, fn.param_types, node.args):
+            ac = self.expr_c(a_node)
+            if ty is not None and ty.kind == 'List':
+                sfx = self._list_suffix(ty)
+                if isinstance(a_node, Name):
+                    parts.append(f'.{c_name(p.name)} = poet_copy_{sfx}(&{ac})')
+                else:
+                    parts.append(f'.{c_name(p.name)} = {ac}')
+            else:
+                parts.append(f'.{c_name(p.name)} = {ac}')
+        init = ', '.join(parts) if parts else '0'
+        return (f'({ret_cell} = poet_spawn_run({entry}, '
+                f'poet_spawn_copy_args(&({sname}){{ {init} }}, '
+                f'sizeof({sname}))), {ret_cell})')
+
+        # the spawn expression: a static template struct filled with the
+        # argument values, heap-copied for the task, ret cell returned
+        parts = []
+        for p, ty, a_node in zip(fn.params, fn.param_types, node.args[1:]):
+            ac = self.expr_c(a_node)
+            if ty is not None and ty.kind == 'List':
+                sfx = self._list_suffix(ty)
+                if isinstance(a_node, Name):
+                    parts.append(f'.{c_name(p.name)} = poet_copy_{sfx}(&{ac})')
+                else:
+                    parts.append(f'.{c_name(p.name)} = {ac}')
+            else:
+                parts.append(f'.{c_name(p.name)} = {ac}')
+        init = ', '.join(parts) if parts else '0'
+        return (f'({ret_cell} = poet_spawn_run({entry}, '
+                f'poet_spawn_copy_args(&({sname}){{ {init} }}, '
+                f'sizeof({sname}))), {ret_cell})')
+
+    def _emit_pmap(self, fname, sfx, rsfx, list_c):
+        # pmap(f, list): only the Int-list -> Int-function pair has a C
+        # wrapper today; other element types are rejected with a clear error.
+        if sfx == 'i' and rsfx == 'i':
+            return f'poet_pmap_ii((void(*)(void*))0, &{list_c}, ' \
+                   f'poet_map_fn_{c_name(fname)})'
+        raise PoetError(
+            f'pmap() over a list of suffix {sfx!r} returning {rsfx!r} is '
+            'not supported yet (only Int lists of Int functions)',
+            None, None, None, 'semantic')
+
+    def _emit_preduce(self, fname, sfx, list_c):
+        if sfx == 'i':
+            return f'poet_preduce_ii(poet_reduce_fn_{c_name(fname)}, &{list_c})'
+        raise PoetError(
+            f'preduce() over a list of suffix {sfx!r} is not supported yet '
+            '(only Int lists)',
+            None, None, None, 'semantic')
+        raise PoetError(
+            f'preduce() over a list of suffix {sfx!r} is not supported yet '
+            '(only Int lists)',
+            None, None, None, 'semantic')
+
     def _listlit_temp(self, lit, ty):
         """Emit a temp header for a list literal argument; returns the temp name."""
         suffix = self._list_suffix(ty)
@@ -4334,7 +5165,6 @@ class Codegen:
         self.out.append(f'    static const __int128 __litdata{self.temp_n}[] = {{ {elems} }};')
         self.out.append(f'    {tmp}.data = (__int128*)__litdata{self.temp_n};')
         return tmp
-        raise PoetError(f'unhandled expression {type(node).__name__}', node.line, node.col, 'semantic')
 
 
 # ---------------------------------------------------------------------------

@@ -1,0 +1,13 @@
+pure square_: x >
+  x * x;
+>;
+
+task: n >
+  s: pmap(square_, n);
+  s[0] + s[1] + s[2] + s[3] + s[4]
+>;
+
+jobs: (1, 2, 3, 4, 5);
+h: spawn task(jobs);
+r: join(h);
+log(r);

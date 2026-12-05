@@ -293,6 +293,39 @@ pure. A pure function may be called from a const initializer.
 | `range(a, b)`        | for-in iterator a..b-1                          |
 | `len(list)`          | element count (pure)                            |
 | `str(x)`             | Int/Float/Bool/String to String (pure)          |
+| `spawn f(a, b)`      | run `f` on its own thread with deep-copied args |
+| `join(h)`            | wait for a spawned task, return its result      |
+| `pmap(f, list)`      | pure `f` over a list in parallel, new list      |
+| `preduce(f, list)`   | fold a list with a pure two-arg function        |
+
+## Concurrency: threads without races
+
+Poet programs can use threads without locks. The design is the Erlang
+trick on a C backend: no shared mutable state, so no data races are
+possible, and the compiler enforces the rules statically.
+
+- `spawn f(args);` runs `f` on its own thread. Every argument is
+  **deep-copied** at the spawn site: scalars by value, lists as their
+  own fresh headers, strings as immutable pointers. The task never
+  aliases the parent's memory.
+- `h: spawn f(x); ... r: join(h);` - `join` blocks until the task
+  finishes and yields its return value (Int, Float, Bool, String, or a
+  whole list). A joinable task is represented as a `Handle` value.
+- **Isolation rule** (`[P1204]`): a spawned function may not read or
+  write a top-level variable. It sees only its deep-copied arguments
+  and its own locals. This is checked at compile time.
+- `pmap(f, nums)` / `preduce(f, nums)` run **pure** functions in
+  parallel (`[P1207]` if `f` is not pure). Purity was already checked
+  by the language, so the runtime can run the kernel on any thread with
+  no synchronization. `pmap` returns a new list; `preduce` folds to a
+  single value.
+- The string scratch pool is **thread-local**: each task has its own
+  pool, so building string temporaries inside a task needs no locking
+  and cannot exhaust the parent's pool.
+
+Currently `pmap`/`preduce` support Int lists with Int-returning pure
+functions (`[P1210]`/`[P1215]` otherwise). `spawn`/`join` support every
+type, including lists and structs.
 
 ## Error model
 

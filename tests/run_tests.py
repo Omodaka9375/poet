@@ -54,6 +54,11 @@ GOLDEN = [
      'count=3, first=1, total=6\n9 squared = 81\n[wrapped]\n'
      'interpolation is just str() + concat: 42 ok\n'
      'value is 84\nstored: value is 84\n', ''),
+    # pmap/preduce: pure kernels over lists (parallel C wrappers)
+    ('threads1.poet', '2\n10\n15\n', ''),
+    # spawn/join: a task with a deep-copied list argument runs on its own
+    # thread; join returns the task's result
+    ('threads2.poet', '55\n', ''),
 ]
 
 ERROR_CASES = [
