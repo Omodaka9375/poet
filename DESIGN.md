@@ -323,9 +323,16 @@ possible, and the compiler enforces the rules statically.
   pool, so building string temporaries inside a task needs no locking
   and cannot exhaust the parent's pool.
 
-Currently `pmap`/`preduce` support Int lists with Int-returning pure
-functions (`[P1210]`/`[P1215]` otherwise). `spawn`/`join` support every
-type, including lists and structs.
+Currently `pmap`/`preduce` support Int, Float and String lists with
+matching pure functions (`[P1210]`/`[P1215]` otherwise); `pmap` takes a
+1-argument kernel, `preduce` a 2-argument kernel (`P1211`/`P1213`).
+`spawn`/`join` support every type, including lists and structs.
+
+One subtlety a String result has: a kernel's strings are built in the
+kernel thread's scratch pool, which dies with that thread. Both the
+`join` string path and the `pmap` String kernel copy every string result
+into the parent's pool before returning, so pointers handed back are
+always valid on the caller's thread.
 
 ## Error model
 

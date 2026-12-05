@@ -59,6 +59,9 @@ GOLDEN = [
     # spawn/join: a task with a deep-copied list argument runs on its own
     # thread; join returns the task's result
     ('threads2.poet', '55\n', ''),
+    # Float and String pmap/preduce kernels (mapped strings are copied out
+    # of the kernel thread's pool before the result list is handed back)
+    ('threads3.poet', '1\n4\n20\na\nccc\nccc\n', ''),
 ]
 
 ERROR_CASES = [
