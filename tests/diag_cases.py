@@ -162,6 +162,10 @@ CASES = [
     ('P1208', 'pure f: x >\n  x;\n>;\ny: pmap(f, 5);\n', {}),
     ('P1210', 'pure f: x >\n  x * 0.5;\n>;\ny: pmap(f, (1, 2));\n', {}),
     ('P1212', 'preduce(1, (1, 2));\n', {}),
+    ('P1216', 'pure f: x >\n  x;\n>;\ny: pfilter(1, (1, 2));\n', {}),
+    ('P1217', 'f: x >\n  log(x);\n>;\ny: pfilter(f, (1, 2));\n', {}),
+    ('P1219', 'pure f: x >\n  true;\n>;\ny: pfilter(f, 5);\n', {}),
+    ('P1220', 'pure f: x >\n  x;\n>;\ny: pfilter(f, (1, 2));\n', {}),
 ]
 
 # P0201 and friends are covered; also assert the internal codes exist.

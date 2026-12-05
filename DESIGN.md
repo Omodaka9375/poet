@@ -297,6 +297,7 @@ pure. A pure function may be called from a const initializer.
 | `join(h)`            | wait for a spawned task, return its result      |
 | `pmap(f, list)`      | pure `f` over a list in parallel, new list      |
 | `preduce(f, list)`   | fold a list with a pure two-arg function        |
+| `pfilter(f, list)`   | keep elements where a pure Bool predicate holds |
 
 ## Concurrency: threads without races
 
@@ -323,10 +324,25 @@ possible, and the compiler enforces the rules statically.
   pool, so building string temporaries inside a task needs no locking
   and cannot exhaust the parent's pool.
 
-Currently `pmap`/`preduce` support Int, Float and String lists with
-matching pure functions (`[P1210]`/`[P1215]` otherwise); `pmap` takes a
-1-argument kernel, `preduce` a 2-argument kernel (`P1211`/`P1213`).
-`spawn`/`join` support every type, including lists and structs.
+Currently `pmap`/`preduce`/`pfilter` support Int, Float, String and
+**struct** lists with matching pure functions (`[P1210]`/`[P1215]`/
+`[P1222]` otherwise); `pmap` takes a 1-argument kernel, `preduce` a
+2-argument kernel, and `pfilter` a Bool-returning 1-argument predicate
+(`P1211`/`P1213`/`P1218`). `spawn`/`join` support every type, including
+lists and structs.
+
+**Struct lists.** A list of structs gets its own storage type
+(`poet_lst_<name>`, a `{ len, cap, data }` header over `poet_s_<name>`
+elements) and a full helper block - `push`/`pop`/`insert`/`remove`/
+`len`/indexing/deep-copy - generated per struct that is actually used as
+a list element. Struct kernels pass the struct by value, so a
+`pmap` kernel that builds a new struct with `p { v.x * 10, v.y * 10 };`
+works with no aliasing between threads.
+
+**pfilter.** `pfilter(f, nums)` runs a pure Bool predicate over the list
+on one worker thread and returns a new list of the elements that kept.
+The predicate must return Bool (`[P1220]`); the kernel result list is
+built in the worker thread and handed back after it joins.
 
 One subtlety a String result has: a kernel's strings are built in the
 kernel thread's scratch pool, which dies with that thread. Both the

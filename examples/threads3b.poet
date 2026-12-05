@@ -1,0 +1,38 @@
+pure half_: x >
+  x / 2;
+>;
+pure sum_: a, b >
+  a + b;
+>;
+pure id_: s >
+  s;
+>;
+pure longer_: a, b >
+  if (len(a) > len(b), a : b);
+>;
+temps: (2.0, 4.0, 6.0, 8.0);
+halved: pmap(half_, temps);
+log(halved[0]);
+log(halved[3]);
+hot: preduce(sum_, temps);
+log(hot);
+words: ("a", "bb", "ccc");
+loud: pmap(id_, words);
+log(loud[0]);
+log(loud[2]);
+big: preduce(longer_, words);
+log(big);
+p: struct { x, y };
+pure scale_: v >
+  p { v.x * 10, v.y * 10 };
+>;
+pure origin_: a, b >
+  p { a.x + b.x, a.y + b.y };
+>;
+pts: (p { 1, 2 }, p { 3, 4 });
+scaled: pmap(scale_, pts);
+log(scaled[1].x);
+log(scaled[1].y);
+total: preduce(origin_, pts);
+log(total.x);
+log(total.y);

@@ -1,0 +1,27 @@
+pure even_: n >
+  n % 2 == 0;
+>;
+
+pure big_: x >
+  x >= 3.0;
+>;
+
+pure starts_a_: s >
+  find(s, "a") == 0;
+>;
+
+nums: (1, 2, 3, 4, 5, 6);
+evens: pfilter(even_, nums);
+log(len(evens));
+log(evens[0]);
+log(evens[1]);
+
+temps: (1.0, 4.5, 2.0, 8.5);
+hot: pfilter(big_, temps);
+log(len(hot));
+log(hot[0]);
+
+words: ("apple", "pear", "banana");
+a_words: pfilter(starts_a_, words);
+log(len(a_words));
+log(a_words[0]);

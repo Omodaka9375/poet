@@ -1,0 +1,9 @@
+p: struct { x, y };
+pure above_: v >
+  v.y >= 2;
+>;
+ps: (p { 1, 2 }, p { 3, 4 }, p { 5, 6 });
+high: pfilter(above_, ps);
+log(len(high));
+log(high[0].x);
+log(high[1].x);

@@ -62,6 +62,13 @@ GOLDEN = [
     # Float and String pmap/preduce kernels (mapped strings are copied out
     # of the kernel thread's pool before the result list is handed back)
     ('threads3.poet', '1\n4\n20\na\nccc\nccc\n', ''),
+    # struct pmap/preduce kernels (pmap over struct list, fold with a
+    # struct accumulator)
+    ('threads3b.poet', '1\n4\n20\na\nccc\nccc\n30\n40\n4\n6\n', ''),
+    # pfilter over Int, Float, String lists (parallel predicate)
+    ('threads4.poet', '3\n2\n4\n2\n4.5\n1\napple\n', ''),
+    # pfilter over a struct list
+    ('threads5.poet', '3\n1\n3\n', '')
 ]
 
 ERROR_CASES = [
