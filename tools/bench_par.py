@@ -23,7 +23,7 @@ PAIRS = [
     ('par_seq', 'par_pmap',
      'trivial kernel (x*x), 1M Int'),
     ('par_heavy_seq', 'par_heavy_pmap',
-     'heavy kernel (10k-iter loop), 100k Int'),
+     'heavy kernel (1k mul-add iters), 1M Int'),
 ]
 
 

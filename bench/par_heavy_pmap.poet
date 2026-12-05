@@ -1,7 +1,7 @@
 pure heavy: x >
   acc: x;
-  for: i in range(0, 10000) >
-    acc :: acc + x * x;
+  for: k in range(0, 1000) >
+    acc :: acc * 6364136223846793005 + x + k;
   >;
   acc;
 >;
@@ -11,7 +11,7 @@ pure add_: a, b >
 >;
 
 nums: ();
-for: i in range(0, 100000) >
+for: i in range(0, 1000000) >
   push(nums, i);
 >;
 mapped: pmap(heavy, nums);

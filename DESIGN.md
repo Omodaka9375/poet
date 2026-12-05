@@ -315,11 +315,17 @@ possible, and the compiler enforces the rules statically.
 - **Isolation rule** (`[P1204]`): a spawned function may not read or
   write a top-level variable. It sees only its deep-copied arguments
   and its own locals. This is checked at compile time.
-- `pmap(f, nums)` / `preduce(f, nums)` run **pure** functions in
-  parallel (`[P1207]` if `f` is not pure). Purity was already checked
-  by the language, so the runtime can run the kernel on any thread with
-  no synchronization. `pmap` returns a new list; `preduce` folds to a
-  single value.
+- `pmap(f, nums)` / `preduce(f, nums)` / `pfilter(f, nums)` run **pure**
+  functions in parallel (`[P1207]` if `f` is not pure). Purity was
+  already checked by the language, so the runtime can run the kernel on
+  any thread with no synchronization. `pmap` returns a new list;
+  `preduce` folds to a single value (a two-phase tree reduce: G slices
+  folded in parallel, then the G partials combined serially);
+  `pfilter` keeps the elements where a Bool predicate holds.
+- A **persistent worker pool** (POET_POOL_SIZE workers, started lazily
+  on the first kernel call) executes every kernel slice, so repeated
+  pmap/preduce/pfilter calls never pay thread creation again. Kernels
+  below a size cutoff run inline (no pool round trip).
 - The string scratch pool is **thread-local**: each task has its own
   pool, so building string temporaries inside a task needs no locking
   and cannot exhaust the parent's pool.

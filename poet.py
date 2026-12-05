@@ -4039,6 +4039,172 @@ static void* poet_spawn_copy_args(void* src, size_t size) {
     return dst;
 }
 
+/* ---- persistent worker pool for short parallel kernels ----
+   POET_POOL_SIZE workers are started lazily on the first kernel call and
+   reused for every later call, so pmap/pfilter/preduce never pay thread
+   creation again. Each worker owns a two-event mailbox: the caller posts
+   one task and waits for that worker's done event. No shared queue: the
+   kernels split into G disjoint slices, one per worker. */
+
+#define POET_POOL_SIZE 8
+
+typedef struct {
+    void (*fn)(void*);
+    void* arg;
+    volatile long done;
+} poet_pool_task;
+
+typedef struct {
+#if defined(_WIN32)
+    HANDLE wake;          /* auto-reset: "run your task" */
+    HANDLE done_ev;       /* auto-reset: "task finished" */
+#else
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int has_task;
+    int done;
+#endif
+    poet_pool_task* task;
+    poet_thread_t thread;
+} poet_pool_worker;
+
+static poet_pool_worker poet_pool[POET_POOL_SIZE];
+static int poet_pool_up = 0;
+
+#if defined(_WIN32)
+static DWORD WINAPI poet_pool_worker_run(LPVOID p) {
+#else
+static void* poet_pool_worker_run(void* p) {
+#endif
+    poet_pool_worker* w = (poet_pool_worker*)p;
+    for (;;) {
+#if defined(_WIN32)
+        WaitForSingleObject(w->wake, INFINITE);
+#else
+        pthread_mutex_lock(&w->mu);
+        while (!w->has_task) {
+            pthread_cond_wait(&w->cv, &w->mu);
+        }
+        pthread_mutex_unlock(&w->mu);
+#endif
+        poet_pool_task* t = w->task;
+        w->task = NULL;
+        if (t == NULL) {
+            break;   /* NULL task: shut the worker down */
+        }
+        t->fn(t->arg);
+        t->done = 1;
+#if defined(_WIN32)
+        SetEvent(w->done_ev);
+#else
+        pthread_mutex_lock(&w->mu);
+        w->done = 1;
+        w->has_task = 0;
+        pthread_cond_broadcast(&w->cv);
+        pthread_mutex_unlock(&w->mu);
+#endif
+    }
+    return 0;
+}
+
+static void poet_pool_init(void) {
+    if (poet_pool_up) {
+        return;
+    }
+    poet_pool_up = 1;
+    for (int i = 0; i < POET_POOL_SIZE; ++i) {
+        poet_pool_worker* w = &poet_pool[i];
+        w->task = NULL;
+#if defined(_WIN32)
+        w->wake = CreateEvent(NULL, FALSE, FALSE, NULL);
+        w->done_ev = CreateEvent(NULL, FALSE, FALSE, NULL);
+        if (w->wake == NULL || w->done_ev == NULL) {
+            fprintf(stderr, "runtime error: pool init failed\n");
+            exit(1);
+        }
+#else
+        pthread_mutex_init(&w->mu, NULL);
+        pthread_cond_init(&w->cv, NULL);
+        w->has_task = 0;
+        w->done = 0;
+#endif
+#if defined(_WIN32)
+        w->thread = CreateThread(NULL, 0, poet_pool_worker_run, w, 0, NULL);
+        if (w->thread == NULL) {
+            fprintf(stderr, "runtime error: pool init failed\n");
+            exit(1);
+        }
+#else
+        if (pthread_create(&w->thread, NULL, poet_pool_worker_run, w) != 0) {
+            fprintf(stderr, "runtime error: pool init failed\n");
+            exit(1);
+        }
+#endif
+    }
+}
+
+/* post one task to worker k and block until it is done */
+static void poet_pool_submit(int k, poet_pool_task* t) {
+    poet_pool_worker* w = &poet_pool[k];
+    w->task = t;
+#if defined(_WIN32)
+    SetEvent(w->wake);
+    WaitForSingleObject(w->done_ev, INFINITE);
+#else
+    pthread_mutex_lock(&w->mu);
+    w->done = 0;
+    w->has_task = 1;
+    pthread_cond_signal(&w->cv);
+    pthread_mutex_unlock(&w->mu);
+    pthread_mutex_lock(&w->mu);
+    while (!w->done) {
+        pthread_cond_wait(&w->cv, &w->mu);
+    }
+    w->has_task = 0;
+    pthread_mutex_unlock(&w->mu);
+#endif
+}
+
+/* post n tasks to workers 0..n-1 and wait for every one of them */
+static void poet_pool_run_all(int n, void (*fn)(void*), void** args) {
+    poet_pool_init();
+    poet_pool_task tasks[POET_POOL_SIZE];
+    if (n > POET_POOL_SIZE) {
+        n = POET_POOL_SIZE;
+    }
+    for (int k = 0; k < n; ++k) {
+        tasks[k].fn = fn;
+        tasks[k].arg = args[k];
+        tasks[k].done = 0;
+    }
+    for (int k = 0; k < n; ++k) {
+        poet_pool_worker* w = &poet_pool[k];
+        w->task = &tasks[k];
+#if defined(_WIN32)
+        SetEvent(w->wake);
+#else
+        pthread_mutex_lock(&w->mu);
+        w->done = 0;
+        w->has_task = 1;
+        pthread_cond_signal(&w->cv);
+        pthread_mutex_unlock(&w->mu);
+#endif
+    }
+    for (int k = 0; k < n; ++k) {
+        poet_pool_worker* w = &poet_pool[k];
+#if defined(_WIN32)
+        WaitForSingleObject(w->done_ev, INFINITE);
+#else
+        pthread_mutex_lock(&w->mu);
+        while (!w->done) {
+            pthread_cond_wait(&w->cv, &w->mu);
+        }
+        w->has_task = 0;
+        pthread_mutex_unlock(&w->mu);
+#endif
+    }
+}
+
 /* ---- pmap/preduce cell: one element job's input and result ---- */
 typedef struct {
     void* list;          /* source list header (poet_l*) */
@@ -4074,8 +4240,6 @@ static void* poet_pmap_ii_run(void* p) {
 #endif
 }
 
-#define POET_PMAP_THREADS 8
-
 typedef struct {
     const __int128* data;
     __int128* out;
@@ -4084,16 +4248,11 @@ typedef struct {
     __int128 (*f)(__int128);
 } poet_pmap_ii_slice;
 
-#if defined(_WIN32)
-static DWORD WINAPI poet_pmap_ii_slice_run(LPVOID p) {
-#else
-static void* poet_pmap_ii_slice_run(void* p) {
-#endif
+static void poet_pmap_ii_slice_run(void* p) {
     poet_pmap_ii_slice* s = (poet_pmap_ii_slice*)p;
     for (long long i = 0; i < s->len; ++i) {
         s->out[s->start + i] = s->f(s->data[s->start + i]);
     }
-    return 0;
 }
 
 static poet_li poet_pmap_ii(void (*unused)(void*), poet_li* src,
@@ -4106,13 +4265,14 @@ static poet_li poet_pmap_ii(void (*unused)(void*), poet_li* src,
     if (src->len == 0) {
         return out;
     }
-    long long chunk = (src->len + POET_PMAP_THREADS - 1) / POET_PMAP_THREADS;
-    poet_pmap_ii_slice slices[POET_PMAP_THREADS];
-    poet_thread_t threads[POET_PMAP_THREADS];
-    int spawned = 0;
-    for (int k = 0; k < POET_PMAP_THREADS; ++k) {
-        long long start = k * chunk;
-        if (start >= src->len) break;
+    int g = src->len >= POET_POOL_SIZE * 2 ? POET_POOL_SIZE
+                                           : (int)((src->len + 1) / 2);
+    if (g < 1) g = 1;
+    long long chunk = (src->len + g - 1) / g;
+    poet_pmap_ii_slice slices[POET_POOL_SIZE];
+    void* args[POET_POOL_SIZE];
+    for (int k = 0; k < g; ++k) {
+        long long start = (long long)k * chunk;
         long long len = src->len - start;
         if (len > chunk) len = chunk;
         slices[k].data = src->data;
@@ -4120,26 +4280,9 @@ static poet_li poet_pmap_ii(void (*unused)(void*), poet_li* src,
         slices[k].start = start;
         slices[k].len = len;
         slices[k].f = f;
-#if defined(_WIN32)
-        threads[k] = CreateThread(NULL, 0, poet_pmap_ii_slice_run,
-                                  &slices[k], 0, NULL);
-        if (threads[k] == NULL) { fprintf(stderr, "runtime error: pmap failed\n"); exit(1); }
-#else
-        if (pthread_create(&threads[k], NULL, poet_pmap_ii_slice_run,
-                           &slices[k]) != 0) {
-            fprintf(stderr, "runtime error: pmap failed\n"); exit(1);
-        }
-#endif
-        ++spawned;
+        args[k] = &slices[k];
     }
-    for (int k = 0; k < spawned; ++k) {
-#if defined(_WIN32)
-        WaitForSingleObject(threads[k], INFINITE);
-        CloseHandle(threads[k]);
-#else
-        pthread_join(threads[k], NULL);
-#endif
-    }
+    poet_pool_run_all(g, poet_pmap_ii_slice_run, args);
     return out;
 }
 
@@ -4158,11 +4301,7 @@ typedef struct {
     size_t elem_size;
 } poet_pfilter_args;
 
-#if defined(_WIN32)
-static DWORD WINAPI poet_pfilter_run(LPVOID p) {
-#else
-static void* poet_pfilter_run(void* p) {
-#endif
+static void poet_pfilter_run(void* p) {
     poet_pfilter_args* a = (poet_pfilter_args*)p;
     char* dst = (char*)a->out;
     const char* src = (const char*)a->data;
@@ -4175,38 +4314,22 @@ static void* poet_pfilter_run(void* p) {
         }
     }
     *a->out_len = kept;
-    free(a);
-#if defined(_WIN32)
-    return 0;
-#else
-    return NULL;
-#endif
 }
 
 static void* poet_pfilter_common(void* data, long long len, void* out,
                                  long long* out_len,
                                  int (*tramp)(void*, long long), void* f,
                                  size_t elem_size) {
-    poet_pfilter_args* a = (poet_pfilter_args*)poet_xmalloc(sizeof(*a));
-    a->data = data;
-    a->len = len;
-    a->out = out;
-    a->out_len = out_len;
-    a->tramp = tramp;
-    a->f = f;
-    a->elem_size = elem_size;
-#if defined(_WIN32)
-    HANDLE t = CreateThread(NULL, 0, poet_pfilter_run, a, 0, NULL);
-    if (t == NULL) { fprintf(stderr, "runtime error: pfilter failed\n"); exit(1); }
-    WaitForSingleObject(t, INFINITE);
-    CloseHandle(t);
-#else
-    pthread_t t;
-    if (pthread_create(&t, NULL, poet_pfilter_run, a) != 0) {
-        fprintf(stderr, "runtime error: pfilter failed\n"); exit(1);
-    }
-    pthread_join(t, NULL);
-#endif
+    poet_pfilter_args a;
+    a.data = data;
+    a.len = len;
+    a.out = out;
+    a.out_len = out_len;
+    a.tramp = tramp;
+    a.f = f;
+    a.elem_size = elem_size;
+    void* arg_ptr = &a;
+    poet_pool_run_all(1, poet_pfilter_run, &arg_ptr);
     return out;
 }
 
@@ -4262,15 +4385,58 @@ static poet_ls poet_pfilter_s(void (*unused)(void*), poet_ls* src,
 }
 
 /* preduce with an Int-returning pure function over an Int list */
+typedef struct {
+    const __int128* data;
+    long long start;
+    long long len;
+    __int128 (*f)(__int128, __int128);
+    __int128 out;
+} poet_preduce_ii_slice;
+
+static void poet_preduce_ii_slice_run(void* p) {
+    poet_preduce_ii_slice* s = (poet_preduce_ii_slice*)p;
+    __int128 acc = s->data[s->start];
+    for (long long i = 1; i < s->len; ++i) {
+        acc = s->f(acc, s->data[s->start + i]);
+    }
+    s->out = acc;
+}
+
 static __int128 poet_preduce_ii(__int128 (*f)(__int128, __int128),
                                 poet_li* src) {
     if (src->len == 0) {
         fprintf(stderr, "runtime error: preduce of an empty list\n");
         exit(1);
     }
-    __int128 acc = src->data[0];
-    for (long long i = 1; i < src->len; ++i) {
-        acc = f(acc, src->data[i]);
+    if (src->len < POET_POOL_SIZE * 2) {
+        /* small list: the fold is cheaper than the round trip */
+        __int128 acc = src->data[0];
+        for (long long i = 1; i < src->len; ++i) {
+            acc = f(acc, src->data[i]);
+        }
+        return acc;
+    }
+    /* two-phase tree reduce: fold G disjoint slices in parallel, then
+       combine the G partial results serially */
+    int g = POET_POOL_SIZE;
+    long long chunk = (src->len + g - 1) / g;
+    poet_preduce_ii_slice slices[POET_POOL_SIZE];
+    void* args[POET_POOL_SIZE];
+    for (int k = 0; k < g; ++k) {
+        long long start = (long long)k * chunk;
+        long long len = src->len - start;
+        if (len > chunk) len = chunk;
+        if (len <= 0) { g = k; break; }
+        slices[k].data = src->data;
+        slices[k].start = start;
+        slices[k].len = len;
+        slices[k].f = f;
+        args[k] = &slices[k];
+    }
+    poet_pool_run_all(g, poet_preduce_ii_slice_run, args);
+    __int128 acc = slices[0].out;
+    for (int k = 1; k < g; ++k) {
+        acc = f(acc, slices[k].out);
     }
     return acc;
 }
@@ -4303,6 +4469,21 @@ static void* poet_pmap_ff_run(void* p) {
 #endif
 }
 
+typedef struct {
+    const double* data;
+    double* out;
+    long long start;
+    long long len;
+    double (*f)(double);
+} poet_pmap_ff_slice;
+
+static void poet_pmap_ff_slice_run(void* p) {
+    poet_pmap_ff_slice* s = (poet_pmap_ff_slice*)p;
+    for (long long i = 0; i < s->len; ++i) {
+        s->out[s->start + i] = s->f(s->data[s->start + i]);
+    }
+}
+
 static poet_lf poet_pmap_ff(void (*unused)(void*), poet_lf* src,
                             double (*f)(double)) {
     (void)unused;
@@ -4310,24 +4491,45 @@ static poet_lf poet_pmap_ff(void (*unused)(void*), poet_lf* src,
     out.len = src->len;
     out.cap = src->len > 0 ? src->len : 4;
     out.data = (double*)poet_xmalloc((size_t)out.cap * sizeof(double));
-    poet_pmap_ff_args* a = (poet_pmap_ff_args*)poet_xmalloc(sizeof(*a));
-    a->data = src->data;
-    a->len = src->len;
-    a->out = out.data;
-    a->f = f;
-#if defined(_WIN32)
-    HANDLE t = CreateThread(NULL, 0, poet_pmap_ff_run, a, 0, NULL);
-    if (t == NULL) { fprintf(stderr, "runtime error: pmap failed\n"); exit(1); }
-    WaitForSingleObject(t, INFINITE);
-    CloseHandle(t);
-#else
-    pthread_t t;
-    if (pthread_create(&t, NULL, poet_pmap_ff_run, a) != 0) {
-        fprintf(stderr, "runtime error: pmap failed\n"); exit(1);
+    if (src->len == 0) {
+        return out;
     }
-    pthread_join(t, NULL);
-#endif
+    int g = src->len >= POET_POOL_SIZE * 2 ? POET_POOL_SIZE
+                                           : (int)((src->len + 1) / 2);
+    if (g < 1) g = 1;
+    long long chunk = (src->len + g - 1) / g;
+    poet_pmap_ff_slice slices[POET_POOL_SIZE];
+    void* args[POET_POOL_SIZE];
+    for (int k = 0; k < g; ++k) {
+        long long start = (long long)k * chunk;
+        long long len = src->len - start;
+        if (len > chunk) len = chunk;
+        slices[k].data = src->data;
+        slices[k].out = out.data;
+        slices[k].start = start;
+        slices[k].len = len;
+        slices[k].f = f;
+        args[k] = &slices[k];
+    }
+    poet_pool_run_all(g, poet_pmap_ff_slice_run, args);
     return out;
+}
+
+typedef struct {
+    const double* data;
+    long long start;
+    long long len;
+    double part;
+    double (*f)(double, double);
+} poet_preduce_ff_slice;
+
+static void poet_preduce_ff_slice_run(void* p) {
+    poet_preduce_ff_slice* s = (poet_preduce_ff_slice*)p;
+    double acc = s->data[s->start];
+    for (long long i = 1; i < s->len; ++i) {
+        acc = s->f(acc, s->data[s->start + i]);
+    }
+    s->part = acc;
 }
 
 static double poet_preduce_ff(double (*f)(double, double), poet_lf* src) {
@@ -4335,9 +4537,35 @@ static double poet_preduce_ff(double (*f)(double, double), poet_lf* src) {
         fprintf(stderr, "runtime error: preduce of an empty list\n");
         exit(1);
     }
-    double acc = src->data[0];
-    for (long long i = 1; i < src->len; ++i) {
-        acc = f(acc, src->data[i]);
+    if (src->len < POET_POOL_SIZE * 2) {
+        double acc = src->data[0];
+        for (long long i = 1; i < src->len; ++i) {
+            acc = f(acc, src->data[i]);
+        }
+        return acc;
+    }
+    int g = POET_POOL_SIZE;
+    long long chunk = (src->len + g - 1) / g;
+    poet_preduce_ff_slice slices[POET_POOL_SIZE];
+    void* args[POET_POOL_SIZE];
+    int used = 0;
+    for (int k = 0; k < g; ++k) {
+        long long start = (long long)k * chunk;
+        long long len = src->len - start;
+        if (len > chunk) len = chunk;
+        if (len <= 0) break;
+        slices[used].data = src->data;
+        slices[used].start = start;
+        slices[used].len = len;
+        slices[used].part = 0;
+        slices[used].f = f;
+        args[used] = &slices[used];
+        ++used;
+    }
+    poet_pool_run_all(used, poet_preduce_ff_slice_run, args);
+    double acc = slices[0].part;
+    for (int k = 1; k < used; ++k) {
+        acc = f(acc, slices[k].part);
     }
     return acc;
 }
@@ -4371,6 +4599,21 @@ static void* poet_pmap_ss_run(void* p) {
 #endif
 }
 
+typedef struct {
+    const char* const* data;
+    const char** out;
+    long long start;
+    long long len;
+    const char* (*f)(const char*);
+} poet_pmap_ss_slice;
+
+static void poet_pmap_ss_slice_run(void* p) {
+    poet_pmap_ss_slice* s = (poet_pmap_ss_slice*)p;
+    for (long long i = 0; i < s->len; ++i) {
+        s->out[s->start + i] = s->f(s->data[s->start + i]);
+    }
+}
+
 static poet_ls poet_pmap_ss(void (*unused)(void*), poet_ls* src,
                             const char* (*f)(const char*)) {
     (void)unused;
@@ -4378,31 +4621,34 @@ static poet_ls poet_pmap_ss(void (*unused)(void*), poet_ls* src,
     out.len = src->len;
     out.cap = src->len > 0 ? src->len : 4;
     out.data = (const char**)poet_xmalloc((size_t)out.cap * sizeof(const char*));
-    poet_pmap_ss_args* a = (poet_pmap_ss_args*)poet_xmalloc(sizeof(*a));
-    a->data = src->data;
-    a->len = src->len;
-    a->out = out.data;
-    a->f = f;
-#if defined(_WIN32)
-    HANDLE t = CreateThread(NULL, 0, poet_pmap_ss_run, a, 0, NULL);
-    if (t == NULL) { fprintf(stderr, "runtime error: pmap failed\n"); exit(1); }
-    WaitForSingleObject(t, INFINITE);
-    CloseHandle(t);
-#else
-    pthread_t t;
-    if (pthread_create(&t, NULL, poet_pmap_ss_run, a) != 0) {
-        fprintf(stderr, "runtime error: pmap failed\n"); exit(1);
-    }
-    pthread_join(t, NULL);
-#endif
-    /* the kernel thread built its strings in its own thread-local pool,
-       which dies with the thread: copy every result into this thread's
-       pool before returning */
-    for (long long i = 0; i < out.len; ++i) {
-        size_t n = strlen(out.data[i]);
-        char* dst = poet_pool_alloc(n);
-        memcpy(dst, out.data[i], n + 1);
-        out.data[i] = dst;
+    if (src->len > 0) {
+        int g = src->len >= POET_POOL_SIZE * 2 ? POET_POOL_SIZE
+                                               : (int)((src->len + 1) / 2);
+        if (g < 1) g = 1;
+        long long chunk = (src->len + g - 1) / g;
+        poet_pmap_ss_slice slices[POET_POOL_SIZE];
+        void* args[POET_POOL_SIZE];
+        for (int k = 0; k < g; ++k) {
+            long long start = (long long)k * chunk;
+            long long len = src->len - start;
+            if (len > chunk) len = chunk;
+            slices[k].data = src->data;
+            slices[k].out = out.data;
+            slices[k].start = start;
+            slices[k].len = len;
+            slices[k].f = f;
+            args[k] = &slices[k];
+        }
+        poet_pool_run_all(g, poet_pmap_ss_slice_run, args);
+        /* the kernel threads built strings in their own thread-local pools,
+           which die with the threads: copy every result into this thread's
+           pool before returning */
+        for (long long q = 0; q < out.len; ++q) {
+            size_t n = strlen(out.data[q]);
+            char* dst = poet_pool_alloc(n);
+            memcpy(dst, out.data[q], n + 1);
+            out.data[q] = dst;
+        }
     }
     return out;
 }
@@ -4957,22 +5203,12 @@ class Codegen:
         L('}')
         # struct kernels: pmap (1-arg) and preduce (2-arg), generic over the
         # struct element type; the kernel adapters are emitted per function
-        L(f'typedef struct {{ const {et}* data; long long len; {et}* out; {et} (*f)({et}); }} poet_pmap_{sfx}_args;')
-        L('#if defined(_WIN32)')
-        L(f'static DWORD WINAPI poet_pmap_{sfx}_run(LPVOID p) {{')
-        L('#else')
-        L(f'static void* poet_pmap_{sfx}_run(void* p) {{')
-        L('#endif')
-        L(f'    poet_pmap_{sfx}_args* a = (poet_pmap_{sfx}_args*)p;')
-        L('    for (long long i = 0; i < a->len; ++i) {')
-        L('        a->out[i] = a->f(a->data[i]);')
+        L(f'typedef struct {{ const {et}* data; {et}* out; long long start; long long len; {et} (*f)({et}); }} poet_pmap_{sfx}_slice;')
+        L(f'static void poet_pmap_{sfx}_slice_run(void* p) {{')
+        L(f'    poet_pmap_{sfx}_slice* s = (poet_pmap_{sfx}_slice*)p;')
+        L('    for (long long i = 0; i < s->len; ++i) {')
+        L('        s->out[s->start + i] = s->f(s->data[s->start + i]);')
         L('    }')
-        L('    free(a);')
-        L('#if defined(_WIN32)')
-        L('    return 0;')
-        L('#else')
-        L('    return NULL;')
-        L('#endif')
         L('}')
         L(f'static poet_l{sfx} poet_pmap_{sfx}(void (*unused)(void*), poet_l{sfx}* src, {et} (*f)({et})) {{')
         L('    (void)unused;')
@@ -4980,23 +5216,27 @@ class Codegen:
         L('    out.len = src->len;')
         L('    out.cap = src->len > 0 ? src->len : 4;')
         L(f'    out.data = ({et}*)poet_xmalloc((size_t)out.cap * sizeof({et}));')
-        L(f'    poet_pmap_{sfx}_args* a = (poet_pmap_{sfx}_args*)poet_xmalloc(sizeof(*a));')
-        L('    a->data = src->data;')
-        L('    a->len = src->len;')
-        L('    a->out = out.data;')
-        L('    a->f = f;')
-        L('#if defined(_WIN32)')
-        L(f'    HANDLE t = CreateThread(NULL, 0, poet_pmap_{sfx}_run, a, 0, NULL);')
-        L('    if (t == NULL) { fprintf(stderr, "runtime error: pmap failed\\n"); exit(1); }')
-        L('    WaitForSingleObject(t, INFINITE);')
-        L('    CloseHandle(t);')
-        L('#else')
-        L('    pthread_t t;')
-        L(f'    if (pthread_create(&t, NULL, poet_pmap_{sfx}_run, a) != 0) {{')
-        L('        fprintf(stderr, "runtime error: pmap failed\\n"); exit(1);')
+        L('    if (src->len == 0) {')
+        L('        return out;')
         L('    }')
-        L('    pthread_join(t, NULL);')
-        L('#endif')
+        L('    int g = src->len >= POET_POOL_SIZE * 2 ? POET_POOL_SIZE')
+        L('                                       : (int)((src->len + 1) / 2);')
+        L('    if (g < 1) g = 1;')
+        L('    long long chunk = (src->len + g - 1) / g;')
+        L(f'    poet_pmap_{sfx}_slice slices[POET_POOL_SIZE];')
+        L('    void* args[POET_POOL_SIZE];')
+        L('    for (int k = 0; k < g; ++k) {')
+        L('        long long start = (long long)k * chunk;')
+        L('        long long len = src->len - start;')
+        L('        if (len > chunk) len = chunk;')
+        L('        slices[k].data = src->data;')
+        L('        slices[k].out = out.data;')
+        L('        slices[k].start = start;')
+        L('        slices[k].len = len;')
+        L('        slices[k].f = f;')
+        L('        args[k] = &slices[k];')
+        L('    }')
+        L(f'    poet_pool_run_all(g, poet_pmap_{sfx}_slice_run, args);')
         L('    return out;')
         L('}')
         L(f'static int poet_pfilter_{sfx}_tramp(void* fp, long long ep) {{')
@@ -5012,14 +5252,50 @@ class Codegen:
         L(f'    poet_pfilter_common(src->data, src->len, out.data, &out.len, poet_pfilter_{sfx}_tramp, (void*)f, sizeof({et}));')
         L('    return out;')
         L('}')
+        L(f'typedef struct {{ const {et}* data; long long start; long long len; {et} part; {et} (*f)({et}, {et}); }} poet_preduce_{sfx}_slice;')
+        L(f'static void poet_preduce_{sfx}_slice_run(void* p) {{')
+        L(f'    poet_preduce_{sfx}_slice* s = (poet_preduce_{sfx}_slice*)p;')
+        L(f'    {et} acc = s->data[s->start];')
+        L('    for (long long i = 1; i < s->len; ++i) {')
+        L('        acc = s->f(acc, s->data[s->start + i]);')
+        L('    }')
+        L('    s->part = acc;')
+        L('}')
         L(f'static {et} poet_preduce_{sfx}({et} (*f)({et}, {et}), poet_l{sfx}* src) {{')
         L('    if (src->len == 0) {')
         L('        fprintf(stderr, "runtime error: preduce of an empty list\\n");')
         L('        exit(1);')
         L('    }')
-        L(f'    {et} acc = src->data[0];')
-        L('    for (long long i = 1; i < src->len; ++i) {')
-        L('        acc = f(acc, src->data[i]);')
+        L('    if (src->len < POET_POOL_SIZE * 2) {')
+        L(f'        {et} acc = src->data[0];')
+        L('        for (long long i = 1; i < src->len; ++i) {')
+        L('            acc = f(acc, src->data[i]);')
+        L('        }')
+        L('        return acc;')
+        L('    }')
+        L('    int g = POET_POOL_SIZE;')
+        L('    long long chunk = (src->len + g - 1) / g;')
+        L(f'    poet_preduce_{sfx}_slice slices[POET_POOL_SIZE];')
+        L('    void* args[POET_POOL_SIZE];')
+        L('    int used = 0;')
+        L('    for (int k = 0; k < g; ++k) {')
+        L('        long long start = (long long)k * chunk;')
+        L('        long long len = src->len - start;')
+        L('        if (len > chunk) len = chunk;')
+        L('        if (len <= 0) break;')
+        L('        slices[used].data = src->data;')
+        L('        slices[used].start = start;')
+        L('        slices[used].len = len;')
+        L(f'        memset(&slices[used].part, 0, sizeof({et}));')
+        L('        slices[used].f = f;')
+        L('        args[used] = &slices[used];')
+        L('        ++used;')
+        L('    }')
+        L(f'    poet_pool_run_all(used, poet_preduce_{sfx}_slice_run, args);')
+        L(f'    {et} acc;')
+        L('    memcpy(&acc, &slices[0].part, sizeof(acc));')
+        L('    for (int k = 1; k < used; ++k) {')
+        L('        acc = f(acc, slices[k].part);')
         L('    }')
         L('    return acc;')
         L('}')
