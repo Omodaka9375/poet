@@ -1,0 +1,9 @@
+nums: ();
+for: i in range(0, 1000000) >
+  push(nums, i);
+>;
+total: 0;
+for: i in range(0, 1000000) >
+  total :: total + nums[i] * nums[i];
+>;
+log(total);

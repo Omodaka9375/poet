@@ -1545,8 +1545,10 @@ class Analyzer:
                 self._collect_calls_stmt(st, env, sites)
         elif isinstance(stmt, ForStmt):
             self._collect_calls(stmt.iterable, env, sites)
+            inner = env.enter_block()
+            inner.declare_var(stmt.var, INT, stmt)
             for st in stmt.body:
-                self._collect_calls_stmt(st, env, sites)
+                self._collect_calls_stmt(st, inner, sites)
         elif isinstance(stmt, WhileStmt):
             self._collect_calls(stmt.cond, env, sites)
             for st in stmt.body:
@@ -4072,6 +4074,28 @@ static void* poet_pmap_ii_run(void* p) {
 #endif
 }
 
+#define POET_PMAP_THREADS 8
+
+typedef struct {
+    const __int128* data;
+    __int128* out;
+    long long start;
+    long long len;
+    __int128 (*f)(__int128);
+} poet_pmap_ii_slice;
+
+#if defined(_WIN32)
+static DWORD WINAPI poet_pmap_ii_slice_run(LPVOID p) {
+#else
+static void* poet_pmap_ii_slice_run(void* p) {
+#endif
+    poet_pmap_ii_slice* s = (poet_pmap_ii_slice*)p;
+    for (long long i = 0; i < s->len; ++i) {
+        s->out[s->start + i] = s->f(s->data[s->start + i]);
+    }
+    return 0;
+}
+
 static poet_li poet_pmap_ii(void (*unused)(void*), poet_li* src,
                             __int128 (*f)(__int128)) {
     (void)unused;
@@ -4079,23 +4103,43 @@ static poet_li poet_pmap_ii(void (*unused)(void*), poet_li* src,
     out.len = src->len;
     out.cap = src->len > 0 ? src->len : 4;
     out.data = poet_xmalloc((size_t)out.cap * sizeof(__int128));
-    poet_pmap_ii_args* a = (poet_pmap_ii_args*)poet_xmalloc(sizeof(*a));
-    a->data = src->data;
-    a->len = src->len;
-    a->out = out.data;
-    a->f = f;
-#if defined(_WIN32)
-    HANDLE t = CreateThread(NULL, 0, poet_pmap_ii_run, a, 0, NULL);
-    if (t == NULL) { fprintf(stderr, "runtime error: pmap failed\n"); exit(1); }
-    WaitForSingleObject(t, INFINITE);
-    CloseHandle(t);
-#else
-    pthread_t t;
-    if (pthread_create(&t, NULL, poet_pmap_ii_run, a) != 0) {
-        fprintf(stderr, "runtime error: pmap failed\n"); exit(1);
+    if (src->len == 0) {
+        return out;
     }
-    pthread_join(t, NULL);
+    long long chunk = (src->len + POET_PMAP_THREADS - 1) / POET_PMAP_THREADS;
+    poet_pmap_ii_slice slices[POET_PMAP_THREADS];
+    poet_thread_t threads[POET_PMAP_THREADS];
+    int spawned = 0;
+    for (int k = 0; k < POET_PMAP_THREADS; ++k) {
+        long long start = k * chunk;
+        if (start >= src->len) break;
+        long long len = src->len - start;
+        if (len > chunk) len = chunk;
+        slices[k].data = src->data;
+        slices[k].out = out.data;
+        slices[k].start = start;
+        slices[k].len = len;
+        slices[k].f = f;
+#if defined(_WIN32)
+        threads[k] = CreateThread(NULL, 0, poet_pmap_ii_slice_run,
+                                  &slices[k], 0, NULL);
+        if (threads[k] == NULL) { fprintf(stderr, "runtime error: pmap failed\n"); exit(1); }
+#else
+        if (pthread_create(&threads[k], NULL, poet_pmap_ii_slice_run,
+                           &slices[k]) != 0) {
+            fprintf(stderr, "runtime error: pmap failed\n"); exit(1);
+        }
 #endif
+        ++spawned;
+    }
+    for (int k = 0; k < spawned; ++k) {
+#if defined(_WIN32)
+        WaitForSingleObject(threads[k], INFINITE);
+        CloseHandle(threads[k]);
+#else
+        pthread_join(threads[k], NULL);
+#endif
+    }
     return out;
 }
 

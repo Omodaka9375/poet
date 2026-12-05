@@ -1,0 +1,18 @@
+pure heavy: x >
+  acc: x;
+  for: k in range(0, 10000) >
+    acc :: acc + x * x;
+  >;
+  acc;
+>;
+
+nums: ();
+for: i in range(0, 100000) >
+  push(nums, i);
+>;
+total: 0;
+for: j in range(0, 100000) >
+  v: heavy(nums[j]);
+  total :: total + v;
+>;
+log(total);

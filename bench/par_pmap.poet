@@ -1,0 +1,15 @@
+pure sq_: x >
+  x * x;
+>;
+
+pure add_: a, b >
+  a + b;
+>;
+
+nums: ();
+for: i in range(0, 1000000) >
+  push(nums, i);
+>;
+squares: pmap(sq_, nums);
+total: preduce(add_, squares);
+log(total);

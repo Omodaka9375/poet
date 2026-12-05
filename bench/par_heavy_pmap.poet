@@ -1,0 +1,19 @@
+pure heavy: x >
+  acc: x;
+  for: i in range(0, 10000) >
+    acc :: acc + x * x;
+  >;
+  acc;
+>;
+
+pure add_: a, b >
+  a + b;
+>;
+
+nums: ();
+for: i in range(0, 100000) >
+  push(nums, i);
+>;
+mapped: pmap(heavy, nums);
+total: preduce(add_, mapped);
+log(total);
