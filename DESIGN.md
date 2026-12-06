@@ -218,8 +218,12 @@ variables, parameters, and call sites).
 
 ## Strings
 
-Strings are C literals plus a linear scratch buffer for concatenation.
-Built-ins (all pure):
+Strings are immutable values built in a thread-local scratch pool that
+
+grows in malloc'd blocks (no fixed cap; bench/big_strings.poet builds a
+10MB string). The pool is reclaimed at `poet_reset()`, when a task ends,
+and after every worker task, so long-lived hosts and spawn loops stay
+flat. Built-ins (all pure):
 
 | Call                | Meaning                                        |
 |---------------------|------------------------------------------------|
@@ -344,7 +348,8 @@ possible, and the compiler enforces the rules statically.
   finishes, so uneven slice costs still load-balance.
 - The string scratch pool is **thread-local**: each task has its own
   pool, so building string temporaries inside a task needs no locking
-  and cannot exhaust the parent's pool.
+  and cannot exhaust the parent's pool. The pool grows without a fixed
+  cap and is reclaimed when the task ends.
 
 Currently `pmap`/`preduce`/`pfilter` support Int, Float, String and
 **struct** lists with matching pure functions (`[P1210]`/`[P1215]`/
@@ -367,10 +372,10 @@ The predicate must return Bool (`[P1220]`); the kernel result list is
 built in the worker thread and handed back after it joins.
 
 One subtlety a String result has: a kernel's strings are built in the
-kernel thread's scratch pool, which dies with that thread. Both the
-`join` string path and the `pmap` String kernel copy every string result
-into the parent's pool before returning, so pointers handed back are
-always valid on the caller's thread.
+kernel thread's scratch pool. String results are therefore copied into
+caller-lifetime (global-arena) memory inside the slice run, and the
+worker's scratch is reclaimed after every pool task, so nothing handed
+back points into worker memory.
 
 ## Error model
 
@@ -388,7 +393,7 @@ prog.poet:2:11: error: [P0520] nested list literals are not supported
 
 Compilation fails with exit code 2; the generated C reports `runtime error:
 <meaning>` on stderr and exits with code 1. Runtime checks: division by zero,
-out-of-bounds indexing, pop from empty list, string scratch-buffer overflow.
+out-of-bounds indexing, pop from empty list.
 
 ## Defined edge cases
 
@@ -405,7 +410,8 @@ Behaviors the earlier draft left open, now pinned down:
 - **String mutation**: strings are immutable values; there is no in-place
   write. `+` builds a fresh buffer, `slice` copies, comparison is `strcmp`.
   No string can alias another string's buffer except through the shared
-  scratch buffer, whose capacity exhaustion is a runtime error exit 1.
+  thread-local scratch pool, which is reclaimed at reset, task end, and
+  after each worker task.
 - **Struct field type conflicts**: a field's type comes from its first
   initializer; a later write of a different type is `[P0418]`. Two structs
   with the same field names and types are the same type (structural).

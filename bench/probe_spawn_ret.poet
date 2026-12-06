@@ -1,6 +1,7 @@
-// Probe: a spawn returning a list and a string. With per-task arenas the
-// task body's buffers would die with the task unless the ret store copies
-// them out. Expected: 4, 6, hello world
+// Probe: spawns returning a list, a string, and a list of strings.
+// With per-task arenas and the reclaimable scratch pool, everything a
+// task builds would die with the task unless the ret store copies it out.
+// Expected: 4, 6, hello world, 3, alice, bob, carol
 mk: n >
   xs: ();
   j: 0;
@@ -15,6 +16,14 @@ greet: name >
   "hello " + name
 >;
 
+names: n >
+  xs: ();
+  push(xs, "alice");
+  push(xs, "bob");
+  push(xs, "carol");
+  xs
+>;
+
 h: spawn mk(4);
 r: join(h);
 log(len(r));
@@ -23,3 +32,12 @@ log(r[3]);
 h2: spawn greet("world");
 s: join(h2);
 log(s);
+
+h3: spawn names(0);
+ns: join(h3);
+log(len(ns));
+k: 0;
+while (k < len(ns)) >
+  log(ns[k]);
+  k :: k + 1;
+>;

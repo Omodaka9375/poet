@@ -1,0 +1,20 @@
+// Big-string demo: doubles a string 20 times, from 10 bytes to 10485760
+// bytes (~10MB). Under the old fixed 1MB scratch buffer this died with
+// "string scratch buffer overflow" around the 17th doubling. Peak scratch
+// usage is ~21MB across all the intermediate results.
+s: "0123456789";
+i: 0;
+while (i < 20) >
+  s :: s + s;
+  i :: i + 1;
+>;
+log(len(s));
+
+// a fresh oversized string after all that, to show the pool keeps working
+t: "abcdefghij";
+j: 0;
+while (j < 17) >
+  t :: t + "x";
+  j :: j + 1;
+>;
+log(len(t));

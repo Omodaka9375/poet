@@ -25,3 +25,12 @@ log(s);
 
 tag: "embed " + "run";
 log(tag);
+
+// string churn: ~2.5KB of scratch per run, reclaimed by poet_reset
+word: "abcdefghij";
+j: 0;
+while (j < 8) >
+  word :: word + word;
+  j :: j + 1;
+>;
+log(len(word));

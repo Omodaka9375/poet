@@ -47,9 +47,15 @@ def main():
         if line.startswith('no_reset_blocks='):
             if int(line.split('=')[1]) <= 10:
                 sys.exit('embed_test: no-reset phase did not grow; demo is not allocation-heavy')
+        if line.startswith('no_reset_scratch='):
+            if int(line.split('=')[1]) <= 1:
+                sys.exit('embed_test: no-reset scratch did not grow; string churn missing')
         if line.startswith('reset_max_blocks='):
             if int(line.split('=')[1]) > 1:
                 sys.exit('embed_test: reset phase did not stay flat')
+        if line.startswith('reset_max_scratch='):
+            if int(line.split('=')[1]) > 1:
+                sys.exit('embed_test: reset scratch did not stay flat')
     print('PASS embed: reset keeps memory flat')
 
 

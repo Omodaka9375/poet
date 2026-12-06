@@ -22,29 +22,37 @@
 #endif
 
 int main(void) {
-    /* phase 1: no reset -> arena blocks climb */
+    /* phase 1: no reset -> arena and scratch blocks climb */
     fflush(stdout);
     freopen(POET_NULL_DEV, "w", stdout);
     for (int i = 0; i < 3000; ++i) {
         poet_run();
     }
     int grown = poet_arena_blocks();
+    int grown_scratch = poet_str_pool_blocks();
 
     /* phase 2: reset -> flat */
     poet_reset();
     int max_blocks = 0;
+    int max_scratch = 0;
     for (int i = 0; i < 3000; ++i) {
         poet_run();
         poet_reset();
         int b = poet_arena_blocks();
+        int sb = poet_str_pool_blocks();
         if (b > max_blocks) {
             max_blocks = b;
+        }
+        if (sb > max_scratch) {
+            max_scratch = sb;
         }
     }
     fflush(stdout);
 
     fprintf(stderr, "no_reset_blocks=%d\n", grown);
+    fprintf(stderr, "no_reset_scratch=%d\n", grown_scratch);
     fprintf(stderr, "reset_max_blocks=%d\n", max_blocks);
-    fprintf(stderr, max_blocks <= 1 ? "EMBED_OK\n" : "EMBED_FAIL\n");
-    return max_blocks <= 1 ? 0 : 1;
+    fprintf(stderr, "reset_max_scratch=%d\n", max_scratch);
+    fprintf(stderr, (max_blocks <= 1 && max_scratch <= 1) ? "EMBED_OK\n" : "EMBED_FAIL\n");
+    return (max_blocks <= 1 && max_scratch <= 1) ? 0 : 1;
 }

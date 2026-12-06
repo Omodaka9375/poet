@@ -313,6 +313,10 @@ prose:
   tasks, each building its own 200-element list; the task-internal
   buffers are reclaimed as each task ends, so the global arena stays
   flat. `python tests/spawn_arena_test.py` asserts it.
+- `bench/big_strings.poet` - the string story: doubles a string from 10
+  bytes to 10MB (the old fixed 1MB scratch buffer died at ~1MB).
+  `python tests/strings_test.py` asserts it, plus a spawn returning a
+  list of strings.
 
 - `bench/attack1b_write_shared.poet` - a kernel trying to write a global
   list through an index. The compiler rejects it with `[P0900]` before any

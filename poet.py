@@ -3644,27 +3644,67 @@ C_RUNTIME = r'''#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define POET_STRBUF_SIZE 1048576
-
 /* the scratch pool is thread-local: spawned tasks get their own pool, so
-   string temporaries are built without any locking. */
+   string temporaries are built without any locking. The pool grows in
+   malloc'd blocks (no fixed cap), so strings of any size work; it is
+   reclaimed by poet_str_reset(), which runs at poet_reset(), at task
+   end, and after every pool task. */
 #ifdef _WIN32
 #define POET_TLS __declspec(thread)
 #else
 #define POET_TLS __thread
 #endif
 
-static POET_TLS char poet_strbuf[POET_STRBUF_SIZE];
-static POET_TLS size_t poet_strbuf_len = 0;
+typedef struct poet_str_block_s { struct poet_str_block_s* next; size_t cap, used; } poet_str_block;
+static POET_TLS poet_str_block* poet_str_head = NULL;
+static POET_TLS size_t poet_str_next_cap = 1u << 16;
 
 static char* poet_pool_alloc(size_t n) {
-    if (n + 1 > POET_STRBUF_SIZE - poet_strbuf_len) {
-        fprintf(stderr, "runtime error: string scratch buffer overflow\n");
-        exit(1);
+    n += 1;
+    if (poet_str_head == NULL || poet_str_head->used + n > poet_str_head->cap) {
+        size_t hdr = (sizeof(poet_str_block) + 15u) & ~(size_t)15u;
+        size_t cap = poet_str_next_cap;
+        if (cap < (1u << 20)) {
+            poet_str_next_cap = cap * 2;
+        }
+        if (n + hdr > cap) {
+            cap = n + hdr;
+        }
+        poet_str_block* b = (poet_str_block*)malloc(hdr + cap);
+        if (b == NULL) {
+            fprintf(stderr, "runtime error: out of memory\n");
+            exit(1);
+        }
+        b->next = poet_str_head;
+        b->cap = cap;
+        b->used = 0;
+        poet_str_head = b;
     }
-    char* dst = poet_strbuf + poet_strbuf_len;
-    poet_strbuf_len += n + 1;
+    char* dst = (char*)poet_str_head + ((sizeof(poet_str_block) + 15u) & ~(size_t)15u)
+                + poet_str_head->used;
+    poet_str_head->used += n;
     return dst;
+}
+
+/* reclaim this thread's string scratch; only safe when no surviving
+   string points into it (poet_reset, task end, after a pool task) */
+static void poet_str_reset(void) {
+    poet_str_block* b = poet_str_head;
+    while (b != NULL) {
+        poet_str_block* next = b->next;
+        free(b);
+        b = next;
+    }
+    poet_str_head = NULL;
+    poet_str_next_cap = 1u << 16;
+}
+
+static int poet_str_pool_blocks(void) {
+    int n = 0;
+    for (poet_str_block* b = poet_str_head; b != NULL; b = b->next) {
+        ++n;
+    }
+    return n;
 }
 
 static char* poet_pool_write(const char* a, const char* b) {
@@ -3755,6 +3795,14 @@ static void* poet_galloc(size_t n) {
     return poet_arena_alloc(&poet_global_arena, n);
 }
 
+/* copy a string into caller-lifetime memory (kernel results, task rets) */
+static const char* poet_gcopy_str(const char* s) {
+    size_t n = strlen(s);
+    char* d = (char*)poet_galloc(n + 1);
+    memcpy(d, s, n + 1);
+    return d;
+}
+
 /* arena realloc: copy to a fresh bump; the old bytes are reclaimed at
    the next reset (or task end), which is the arena contract */
 static void* poet_agrow(void* p, size_t old_n, size_t new_n) {
@@ -3777,7 +3825,7 @@ static int poet_arena_blocks(void) {
 /* reclaim the global arena; call between poet_run() invocations */
 static void poet_reset(void) {
     poet_arena_free(&poet_global_arena);
-    poet_strbuf_len = 0;
+    poet_str_reset();
 }
 
 static void* poet_xmalloc(size_t n) {
@@ -4249,6 +4297,7 @@ static void* poet_task_tramp(void* p) {
     t.fn(t.arg);
     poet_task_arena = NULL;
     poet_arena_free(&local);
+    poet_str_reset();   /* the task's scratch dies with the task */
 #if defined(_WIN32)
     return 0;
 #else
@@ -4325,6 +4374,20 @@ static void poet_store_ret_l(poet_h* h, void* header, size_t size, size_t elem_s
     memcpy(dst, src, size);
     dst->data = poet_galloc((size_t)src->len * elem_size);
     memcpy(dst->data, src->data, (size_t)src->len * elem_size);
+    h->rl = dst;
+    h->is_list = 1;
+}
+
+static void poet_store_ret_ls(poet_h* h, poet_ls* src) {
+    /* string elements live in the task's scratch: copy each one into
+       caller-lifetime memory */
+    poet_ls* dst = (poet_ls*)poet_galloc(sizeof(poet_ls));
+    dst->len = src->len;
+    dst->cap = src->len > 0 ? src->len : 4;
+    dst->data = (const char**)poet_galloc((size_t)dst->cap * sizeof(const char*));
+    for (long long i = 0; i < src->len; ++i) {
+        dst->data[i] = poet_gcopy_str(src->data[i]);
+    }
     h->rl = dst;
     h->is_list = 1;
 }
@@ -4423,6 +4486,7 @@ static void* poet_pool_worker_run(void* p) {
                 }
                 poet_batch_fn(poet_batch_args[idx]);
             }
+            poet_str_reset();   /* worker scratch held only temporaries */
 #if defined(_WIN32)
             SetEvent(w->done_ev);
 #else
@@ -4438,6 +4502,7 @@ static void* poet_pool_worker_run(void* p) {
             break;   /* NULL task: shut the worker down */
         }
         t->fn(t->arg);
+        poet_str_reset();   /* worker scratch held only temporaries */
         t->done = 1;
 #if defined(_WIN32)
         SetEvent(w->done_ev);
@@ -5067,7 +5132,9 @@ typedef struct {
 static void poet_pmap_ss_slice_run(void* p) {
     poet_pmap_ss_slice* s = (poet_pmap_ss_slice*)p;
     for (long long i = 0; i < s->len; ++i) {
-        s->out[s->start + i] = s->f(s->data[s->start + i]);
+        /* copy into caller-lifetime memory: the worker's scratch is
+           reclaimed after every pool task */
+        s->out[s->start + i] = poet_gcopy_str(s->f(s->data[s->start + i]));
     }
 }
 
@@ -5101,15 +5168,8 @@ static poet_ls poet_pmap_ss(void (*unused)(void*), poet_ls* src,
         } else {
             poet_pmap_ss_slice_run(&slices[0]);
         }
-        /* the kernel threads built strings in their own thread-local pools,
-           which die with the threads: copy every result into this thread's
-           pool before returning */
-        for (long long q = 0; q < out.len; ++q) {
-            size_t n = strlen(out.data[q]);
-            char* dst = poet_pool_alloc(n);
-            memcpy(dst, out.data[q], n + 1);
-            out.data[q] = dst;
-        }
+        /* results were copied to caller-lifetime memory inside the
+           slice run, so nothing here points into worker scratch */
     }
     return out;
 }
@@ -5186,6 +5246,13 @@ class Codegen:
                     return f'poet_s_{vt.element}'
                 return self.ty_c(vt)
         return '__int128'
+
+    def _struct_has_strings(self, sname):
+        """True when any field of the struct is a string."""
+        for fname in self.a.structs[sname].fields:
+            if self._struct_field_ctype(sname, fname) == 'const char*':
+                return True
+        return False
 
     def _first_struct_init(self, sname):
         stack = list(self.a.program)
@@ -5733,6 +5800,26 @@ class Codegen:
         L('    return d;')
         L('}')
 
+        # string fields of this struct (spawn args/rets must own them)
+        sname_x = sfx[3:]
+        string_fields = [f for f in self.a.structs[sname_x].fields
+                         if self._struct_field_ctype(sname_x, f) == 'const char*']
+        fixup_loop = (f'    for (long long i = 0; i < src->len; ++i) poet_fixup_{sfx}(&d.data[i]);'
+                      if string_fields else '')
+        if string_fields:
+            L(f'static void poet_fixup_{sfx}({et}* v) {{')
+            for fname in string_fields:
+                L(f'    v->{c_name(fname)} = poet_gcopy_str(v->{c_name(fname)});')
+            L('}')
+            L(f'static {hs} poet_deepcopy_{sfx}(const {hs}* src) {{')
+            L(f'    {hs} d;')
+            L('    d.len = src->len;')
+            L('    d.cap = src->len > 0 ? src->len : 4;')
+            L(f'    d.data = ({et}*)poet_galloc((size_t)d.cap * sizeof({et}));')
+            L(f'    if (src->len > 0) memcpy(d.data, src->data, (size_t)src->len * sizeof({et}));')
+            L(fixup_loop)
+            L('    return d;')
+            L('}')
         # caller-lifetime copy for spawn arguments (see poet_gcopy_i)
         L(f'static {hs} poet_gcopy_{sfx}(const {hs}* src) {{')
         L(f'    {hs} d;')
@@ -5740,6 +5827,8 @@ class Codegen:
         L('    d.cap = src->len > 0 ? src->len : 4;')
         L(f'    d.data = ({et}*)poet_galloc((size_t)d.cap * sizeof({et}));')
         L(f'    if (src->len > 0) memcpy(d.data, src->data, (size_t)src->len * sizeof({et}));')
+        if fixup_loop:
+            L(fixup_loop)
         L('    return d;')
         L('}')
         # struct kernels: pmap (1-arg) and preduce (2-arg), generic over the
@@ -5749,6 +5838,8 @@ class Codegen:
         L(f'    poet_pmap_{sfx}_slice* s = (poet_pmap_{sfx}_slice*)p;')
         L('    for (long long i = 0; i < s->len; ++i) {')
         L('        s->out[s->start + i] = s->f(s->data[s->start + i]);')
+        if string_fields:
+            L(f'        poet_fixup_{sfx}(&s->out[s->start + i]);')
         L('    }')
         L('}')
         L(f'static poet_l{sfx} poet_pmap_{sfx}(void (*unused)(void*), poet_l{sfx}* src, {et} (*f)({et})) {{')
@@ -5805,6 +5896,8 @@ class Codegen:
         L('        acc = s->f(acc, s->data[s->start + i]);')
         L('    }')
         L('    s->part = acc;')
+        if string_fields:
+            L(f'    poet_fixup_{sfx}(&s->part);')
         L('}')
         L(f'static {et} poet_preduce_{sfx}({et} (*f)({et}, {et}), poet_l{sfx}* src) {{')
         L('    if (src->len == 0) {')
@@ -6606,8 +6699,16 @@ class Codegen:
                 sfx_r = self._list_suffix(rt)
                 et_r = (f'poet_s_{sfx_r[3:]}' if sfx_r.startswith('st_')
                         else {'f': 'double', 's': 'const char*'}.get(sfx_r, '__int128'))
-                defs.append(f'    poet_store_ret_l({ret_cell}, &r, '
-                            f'sizeof({self._list_c_type(rt)}), sizeof({et_r}));')
+                if sfx_r == 's':
+                    # string elements live in the task's scratch
+                    defs.append(f'    poet_store_ret_ls({ret_cell}, &r);')
+                elif sfx_r.startswith('st_') and self._struct_has_strings(sfx_r[3:]):
+                    defs.append(f'    {self._list_c_type(rt)} rd = poet_deepcopy_{sfx_r}(&r);')
+                    defs.append(f'    poet_store_ret_l({ret_cell}, &rd, '
+                                f'sizeof({self._list_c_type(rt)}), sizeof({et_r}));')
+                else:
+                    defs.append(f'    poet_store_ret_l({ret_cell}, &r, '
+                                f'sizeof({self._list_c_type(rt)}), sizeof({et_r}));')
             elif rt is not None and rt.kind == 'Float':
                 defs.append(f'    {ret_c} r = {call};')
                 defs.append(f'    poet_store_ret_f({ret_cell}, r);')
