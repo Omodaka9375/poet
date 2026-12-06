@@ -3917,10 +3917,37 @@ static void* poet_amalloc(size_t n) {
     return poet_arena_alloc(poet_task_arena ? poet_task_arena : &poet_global_arena, n);
 }
 
+/* the global arena is written from many threads at once (parallel string
+   kernels copy their results into it), so its bump allocation must be
+   serialized. Task arenas are thread-local and stay lock-free;
+   POET_NO_THREADS builds are single-threaded and skip the lock. */
+#ifndef POET_NO_THREADS
+#if defined(_WIN32)
+#include <windows.h>
+static SRWLOCK poet_glock = SRWLOCK_INIT;
+#else
+#include <pthread.h>
+static pthread_mutex_t poet_glock = PTHREAD_MUTEX_INITIALIZER;
+#endif
+#endif
+
 /* caller-lifetime allocation: always the global arena, even when called
    from inside a task (whose arena dies with the task) */
 static void* poet_galloc(size_t n) {
+#ifndef POET_NO_THREADS
+#if defined(_WIN32)
+    AcquireSRWLockExclusive(&poet_glock);
+    void* p = poet_arena_alloc(&poet_global_arena, n);
+    ReleaseSRWLockExclusive(&poet_glock);
+#else
+    pthread_mutex_lock(&poet_glock);
+    void* p = poet_arena_alloc(&poet_global_arena, n);
+    pthread_mutex_unlock(&poet_glock);
+#endif
+    return p;
+#else
     return poet_arena_alloc(&poet_global_arena, n);
+#endif
 }
 
 /* copy a string into caller-lifetime memory (kernel results, task rets) */

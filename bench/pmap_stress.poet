@@ -1,0 +1,19 @@
+pure id_: s: String >
+  s;
+>;
+
+// 4000 elements: heavy concurrent global-arena allocation under the pool
+base: "abcdefghijklmnop";
+vals: ();
+i: 0;
+while (i < 4000) >
+  push(vals, base);
+  i :: i + 1;
+>;
+
+r: pmap(id_, vals);
+log(len(r));
+log(r[0]);
+log(r[1999]);
+log(r[3999]);
+log(r[1234] == base && r[0] == base && r[3999] == base);
