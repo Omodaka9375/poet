@@ -61,6 +61,9 @@ make fmt          # canonicalize the examples (token-preserving)
 make bench        # Poet vs handwritten C, same flags: identical output, <=2x
 make fuzz         # fuzz acceptance batch
 make fuzz FUZZN=10000   # the full 10k robustness run
+
+# parallel kernels vs sequential loops: output-identical, prints speedups
+python tools/bench_par.py
 ```
 
 A minimal language server (diagnostics, go-to-definition, hover) ships in
@@ -197,6 +200,60 @@ if (is_ok(r)) >
 
 `unwrap` on a failed Result aborts with a clear message.
 
+### Threads
+
+Poet runs pure functions in parallel. The compiler proves the safety rules
+before any code is generated; the runtime never needs locks.
+
+```text
+pure square: x >
+  x * x;
+>;
+
+pure add: a, b >
+  a + b;
+>;
+
+pure isBig: x >
+  x > 3;
+>;
+
+nums: (1, 2, 3, 4, 5);
+
+squares: pmap(square, nums);
+total: preduce(add, squares);
+big: pfilter(isBig, nums);
+log(squares[4]);
+log(total);
+log(big[0]);
+```
+
+`spawn`/`join` run any function on its own thread:
+
+```text
+task: n >
+  s: pmap(square, n);
+  s[0] + s[1];
+>;
+
+jobs: (1, 2, 3, 4, 5);
+h: spawn task(jobs);
+r: join(h);
+log(r);
+```
+
+All of it is checked at compile time:
+
+- kernels take `pure` functions only (`[P1207]`),
+- a spawned task may not read or write globals (`[P1204]`), and receives
+  deep-copied arguments, so tasks cannot race,
+- `pmap`/`preduce`/`pfilter` results are identical to their sequential
+  equivalents; the parallel benchmark asserts it.
+
+Kernels run on a persistent 8-worker pool (no per-call thread creation);
+small lists run inline. The benchmark suite measures both a trivial and a
+heavy kernel: the heavy kernel reaches 4.7x over the sequential loop.
+
 ### Constants
 
 ```text
@@ -238,6 +295,10 @@ You are number 61
   purity checking, bounds checks on fixed-size lists, and full structural
   type inference all run before any code is generated.
 - **Result errors, not exceptions.** Failure is a value.
+- **Parallel, race-free kernels.** `pmap`/`preduce`/`pfilter` run pure
+  functions on a persistent worker pool; spawned tasks get deep-copied
+  arguments and no global access, so there are no data races by
+  construction.
 
 ## Project layout
 
@@ -250,9 +311,11 @@ lib/                  importable modules used by the examples
 bench/                benchmark (Poet program + handwritten-C baseline)
 tools/                poetfmt.py (formatter), poetlsp.py (LSP server),
                       fuzz.py (fuzz harness), check_codes.py (code coverage),
-                      bench.py (benchmark driver)
+                      bench.py (seq benchmark), bench_par.py (parallel
+                      benchmark)
 tests/                run_tests.py (goldens), diag_cases.py (one program per
-                      diagnostic code), fmt_test.py (formatter conformance),
+                      diagnostic code), assign_cases.py (assignment-typing
+                      conformance), fmt_test.py (formatter conformance),
                       lsp_test.py (language-server smoke test)
 DESIGN.md             the frozen language specification and deviations
 Poet.md               the original design document
