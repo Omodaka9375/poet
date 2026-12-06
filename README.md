@@ -301,6 +301,27 @@ You are number 61
   arguments and no global access, so there are no data races by
   construction.
 
+### Every claim has a demo
+
+Each safety claim above is backed by a runnable program in `bench/`, not
+prose:
+
+- `bench/attack1b_write_shared.poet` - a kernel trying to write a global
+  list through an index. The compiler rejects it with `[P0900]` before any
+  code is generated. This used to be a silent data race; the rejection is
+  the language's headline property.
+- `bench/attack3_alias_two_tasks.poet` - one list into two spawned tasks;
+  `push` on the parameter is rejected (`[P0512]`, list params are
+  fixed-size views).
+- `bench/probe_spawn_global.poet` - a spawned task reading a global;
+  rejected (`[P1204]`).
+- `bench/par_heavy_seq.poet` / `bench/par_heavy_pmap.poet` - the hash-mix
+  benchmark: sequential vs `pmap`+`preduce`, identical output, ~4.7x.
+  `python tools/bench_par.py` re-proves it with an output-equality check.
+- `bench/go_heavy.go` - the same kernel in Go: 64-bit `int` wraps the
+  result Poet's 128-bit `Int` keeps, and Go compiles the racy analogue of
+  attack1b silently (its race detector is an opt-in runtime flag).
+
 ## Project layout
 
 ```text
