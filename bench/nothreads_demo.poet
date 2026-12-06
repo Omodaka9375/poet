@@ -1,0 +1,31 @@
+pure square: x >
+  x * x;
+>;
+
+pure add: a, b >
+  a + b;
+>;
+
+pure big2: x >
+  if (x > 50, true : false);
+>;
+
+nums: (1, 2, 3, 4, 5, 60, 70);
+
+squares: pmap(square, nums);
+log(squares[6]);
+log(preduce(add, squares));
+big: pfilter(big2, nums);
+log(big[0]);
+
+task: n >
+  s: pmap(square, n);
+  s[2] + len(n);
+>;
+
+h: spawn task(nums);
+r: join(h);
+log(r);
+
+msg: "sum";
+log(msg + ":" + str(preduce(add, nums)));

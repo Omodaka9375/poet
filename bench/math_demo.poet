@@ -1,0 +1,26 @@
+pure norm: x, y >
+  sqrt(x * x + y * y) * exp(0.0);
+>;
+
+pure mix: a >
+  floor(a + 0.5) + ceil(a / 3.0);
+>;
+
+pure root: x >
+  sqrt(x);
+>;
+
+vals: (4.0, 9.0, 16.0);
+roots: pmap(root, vals);
+log(roots[0]);
+log(roots[1]);
+log(roots[2]);
+log(norm(3.0, 4.0));
+log(mix(7.6));
+log(pow(2.0, 10.0));
+log(ln(exp(1.0)));
+log(abs(-42));
+log(abs(-2.5));
+log(min(3, 7));
+log(max(3.5, 2.0));
+log(round(2.71));

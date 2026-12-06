@@ -1,0 +1,25 @@
+// abi_demo.poet - the three unlocks in one file
+extern host_scale: Float(Float, Float);
+
+// annotated parameters pin the ABI types
+pub square: x: Int >
+  x * x;
+>;
+
+pub scale: x: Float, k: Float >
+  host_scale(x, k);
+>;
+
+pub hypot: x: Float, y: Float >
+  sqrt(x * x + y * y);
+>;
+
+pub shout: s: String >
+  s;
+>;
+
+// pure math builtins inside a parallel kernel live in math_demo.poet;
+// ABI functions must be scalar, so this file keeps them out
+pub maxabs: a: Int, b: Int >
+  max(abs(a), abs(b));
+>;

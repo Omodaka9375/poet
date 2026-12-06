@@ -637,3 +637,34 @@ programs) and `make bench`.
   kind change is a clean `[Pnnnn]` rather than broken C.
 - **No free()**: dynamic list buffers are never freed explicitly; program
   exit reclaims them. This keeps the no-GC, no-destructor model.
+
+## Embedding, ABI and single-thread builds (2026-12)
+
+Three unlocks for hosts, WebAssembly and numeric work; none change the
+race-free core.
+
+**Pure math builtins.** `sqrt exp ln pow abs floor ceil round min max` are
+pure (usable inside `pure` functions and parallel kernels). All are Float
+except `abs`/`min`/`max`, which follow the argument (`Int` stays `Int`).
+Backed by small runtime helpers (`poet_sqrt_f`, `poet_abs_i`, ...) so user
+variables named `sqrt` or `exp` cannot shadow the calls.
+
+**`--no-threads`.** Builds the same generated C with `-DPOET_NO_THREADS`:
+spawn runs its task synchronously and kernels drain the slice batch on the
+calling thread. Every runtime helper keeps its threaded signature, so
+generated code is identical for both builds; the preprocessed output contains
+no thread API at all (the WASM target). Spawn/return cells became static
+structs passed into `poet_spawn_run`, which also removes a latent race where
+a fast-starting task could write the return value before the spawn
+expression assigned the handle pointer.
+
+**`--abi` and `extern`.** Parameter annotations pin a parameter's type
+independently of call sites: `pub square: x: Int > x * x >;` (Int, Float,
+String, Bool). `poet.py compile lib.poet --abi` emits `lib.h` with one
+prototype per `pub` scalar-typed function plus `lib.o` (built with
+`-DPOET_NO_MAIN`); a 64-bit gcc/clang host includes the header, links the
+object and calls the functions directly. `extern name: Ret(Types);`
+declares a host-provided symbol: calls compile to `poet_ext_name(...)` and
+the host links the implementation. Externs are never pure. New codes:
+P1018 (math argument types), P0419 (bad annotation/extern types),
+P1300 (ABI function needs scalar types). `extern` is now a reserved word.

@@ -270,6 +270,17 @@ RULES = [
      'the argument must be a list of that element type'),
     (r'argument type .* does not match parameter type', 'P1013',
      'convert the argument, or fix the parameter type'),
+    (r'expects numeric arguments', 'P1018',
+     'the math builtins take Int or Float arguments'),
+
+    # --- C ABI / extern ---
+    (r'unknown type .* in extern declaration', 'P0419',
+     'extern declarations accept Int, Float, String and Bool'),
+    (r'unknown parameter type', 'P0419',
+     'parameter annotations accept Int, Float, String and Bool'),
+    (r'ABI function', 'P1300',
+     'ABI functions need scalar (Int/Float/String/Bool) parameter and return types; '
+     'annotate parameters (f: x: Int > ... >)'),
 
     # --- concurrency ---
     (r'spawn\(\) expects a function and its arguments', 'P1200',
@@ -439,6 +450,9 @@ CORPUS = {
     'P1011': "call through 'f' expects 2 argument(s), got 3",
     'P1012': "expected a function argument in call to 'apply'",
     'P1013': "argument type Int does not match parameter type String in call to 'f'",
+    'P1018': 'sqrt() expects numeric arguments (got String)',
+    'P0419': "unknown type 'List' in extern declaration of 'f' (use Int, Float, String, Bool)",
+    'P1300': "ABI function 'f' parameter 'x' has no fixed type; annotate it (f: x: Int > ... >)",
 }
 
 _CODES = {}

@@ -117,6 +117,7 @@ KEYWORDS = {
     'elif': 'KW_ELIF', 'switch': 'KW_SWITCH', 'case': 'KW_CASE',
     'pub': 'KW_PUB',
     'spawn': 'KW_SPAWN',
+    'extern': 'KW_EXTERN',
 }
 
 ESCAPES = {'n': '\n', 't': '\t', '"': '"', '\\': '\\', 'r': '\r', '{': '{', '}': '}', '$': '$'}
@@ -361,6 +362,15 @@ class StructInit(Node):
 
 
 @dataclass
+class ExternDecl(Node):
+    """extern name: Ret(Types...); - a host-provided C function."""
+    name: str = ''
+    ret: str = 'Int'
+    param_types: list = field(default_factory=list)
+    body: list = field(default_factory=list)   # empty: generic walkers no-op
+
+
+@dataclass
 class BreakStmt(Node):
     pass
 
@@ -419,6 +429,7 @@ class ConstDecl(Node):
 class Param(Node):
     name: str = ''
     const: bool = False
+    ty_name: str = None
 
 
 @dataclass
@@ -558,8 +569,14 @@ class Parser:
             return True
         if after.kind == 'IDENT' and self.peek(3).kind in ('GT', 'COMMA'):
             return True
+        # annotated parameter: f: x: Int > ...
+        if after.kind == 'IDENT' and self.peek(3).kind == 'COLON' and \
+                self.peek(4).kind == 'IDENT' and self.peek(5).kind in ('GT', 'COMMA'):
+            return True
         if after.kind == 'KW_CONST' and self.peek(3).kind == 'IDENT' and \
-                self.peek(4).kind in ('GT', 'COMMA'):
+                (self.peek(4).kind in ('GT', 'COMMA') or
+                 (self.peek(4).kind == 'COLON' and self.peek(5).kind == 'IDENT' and
+                  self.peek(6).kind in ('GT', 'COMMA'))):
             return True
         return False
 
@@ -571,6 +588,8 @@ class Parser:
 
     def parse_top_level(self):
         tok = self.peek()
+        if tok.kind == 'KW_EXTERN':
+            return self.parse_extern_decl()
         if tok.kind == 'KW_PUB':
             self.next()
             node = self.parse_top_level()
@@ -606,6 +625,28 @@ class Parser:
         node = ImportStmt(kw.line, kw.col)
         node.path = path_tok.text
         node.alias = alias
+        return node
+
+    def parse_extern_decl(self):
+        """extern name: Ret(Type, ...); - declare a host-provided C symbol.
+        The generated C calls poet_ext_<name>(...); the host links it."""
+        kw = self.expect('KW_EXTERN')
+        name_tok = self.expect('IDENT', 'a function name')
+        self.expect('COLON')
+        ret_tok = self.expect('IDENT', 'a return type')
+        self.expect('LPAREN')
+        params = []
+        if not self.check('RPAREN'):
+            params.append(self.expect('IDENT', 'a parameter type').text)
+            while self.check('COMMA'):
+                self.next()
+                params.append(self.expect('IDENT', 'a parameter type').text)
+        self.expect('RPAREN')
+        self.expect('SEMI')
+        node = ExternDecl(kw.line, kw.col)
+        node.name = name_tok.text
+        node.ret = ret_tok.text
+        node.param_types = params
         return node
 
     def parse_const_decl(self):
@@ -688,6 +729,11 @@ class Parser:
         p = Param(tok.line, tok.col)
         p.name = tok.text
         p.const = const
+        p.ty_name = None
+        if self.check('COLON'):
+            self.next()
+            tt = self.expect('IDENT', 'a parameter type')
+            p.ty_name = tt.text
         return p
 
     def parse_block(self, is_function_body=False):
@@ -1323,11 +1369,17 @@ def c_name(name):
         return 'poet_' + name
     return name
 
+MATH_BUILTINS = {'sqrt', 'exp', 'ln', 'pow', 'abs', 'floor', 'ceil', 'round',
+                 'min', 'max'}
 BUILTINS_PURE = {'len', 'range', 'str', 'find', 'slice',
-                 'ok', 'fail', 'unwrap', 'is_ok', 'err_of'}
+                 'ok', 'fail', 'unwrap', 'is_ok', 'err_of'} | MATH_BUILTINS
 BUILTINS_MUTATORS = {'push', 'pop', 'insert', 'remove'}
 BUILTINS_THREADS = {'spawn', 'join', 'pmap', 'preduce', 'pfilter'}
 BUILTINS_ALL = {'log', 'len', 'range', 'str', 'find', 'slice'} | BUILTINS_MUTATORS | BUILTINS_THREADS
+
+# the only types allowed in parameter annotations (f: x: Int >) and in
+# extern declarations; they map 1:1 onto the C ABI
+SCALAR_TYPES = {'Int': INT, 'Float': FLOAT, 'String': STRING, 'Bool': BOOL}
 
 
 class Analyzer:
@@ -1433,12 +1485,55 @@ class Analyzer:
             elif isinstance(node, FuncDecl):
                 if node.name in self.functions:
                     raise PoetError(f"'{node.name}' is already declared", node.line, node.col, 'semantic')
-                self.functions[node.name] = FuncInfo(node.name, node.pure, node,
-                                                     params=list(node.params),
-                                                     param_types=[ANY] * len(node.params))
+                info = FuncInfo(node.name, node.pure, node,
+                                params=list(node.params),
+                                param_types=[ANY] * len(node.params))
+                info.annotated = [getattr(p, 'ty_name', None) is not None
+                                  for p in node.params]
+                for i, p in enumerate(node.params):
+                    tname = getattr(p, 'ty_name', None)
+                    if tname is None:
+                        continue
+                    at = SCALAR_TYPES.get(tname)
+                    if at is None:
+                        raise PoetError(
+                            f"unknown parameter type '{tname}' for '{node.name}' "
+                            '(use Int, Float, String, Bool)',
+                            node.line, node.col, 'semantic')
+                    info.param_types[i] = at
+                self.functions[node.name] = info
                 if getattr(node, '_priv', False) or '__' in node.name and \
                         not getattr(node, 'pub', False):
                     self._priv_names.add(node.name)
+            elif isinstance(node, ExternDecl):
+                if node.name in self.functions or node.name in self.top_vars \
+                        or node.name in self.consts:
+                    raise PoetError(f"'{node.name}' is already declared",
+                                    node.line, node.col, 'semantic')
+                ret = SCALAR_TYPES.get(node.ret)
+                if ret is None:
+                    raise PoetError(
+                        f"unknown type '{node.ret}' in extern declaration of "
+                        f"'{node.name}' (use Int, Float, String, Bool)",
+                        node.line, node.col, 'semantic')
+                pts = []
+                fake = []
+                for j, pt_name in enumerate(node.param_types):
+                    pt = SCALAR_TYPES.get(pt_name)
+                    if pt is None:
+                        raise PoetError(
+                            f"unknown type '{pt_name}' in extern declaration of "
+                            f"'{node.name}' (use Int, Float, String, Bool)",
+                            node.line, node.col, 'semantic')
+                    pts.append(pt)
+                    fp = Param(node.line, node.col)
+                    fp.name = f'_{j}'
+                    fake.append(fp)
+                info = FuncInfo(node.name, False, node, params=fake, param_types=pts)
+                info.return_ty = ret
+                info.is_extern = True
+                info.annotated = [False] * len(fake)
+                self.functions[node.name] = info
             elif isinstance(node, StructDecl):
                 if node.name in self.structs:
                     raise PoetError(f"struct '{node.name}' is already declared", node.line, node.col, 'semantic')
@@ -1765,6 +1860,8 @@ class Analyzer:
                 continue
             self._collect_calls_stmt(node, top_scope, sites)
         for fn in self.functions.values():
+            if getattr(fn, 'is_extern', False):
+                continue
             body_scope = Scope(top_scope)
             for p in fn.params:
                 body_scope.declare_var(p.name, ANY, p, const=p.const)
@@ -1874,8 +1971,12 @@ class Analyzer:
             return bool(found)
 
         for name, fn in self.functions.items():
+            if getattr(fn, 'is_extern', False):
+                continue
             arg_lists = sites.get(name, [])
             for i in range(len(fn.params)):
+                if fn.annotated[i]:
+                    continue   # the annotation pins the parameter type
                 types = [al[i] for al in arg_lists if i < len(al)]
                 # a pmap/preduce list element type pins an Any param
                 if i < 2 and len(fn.params) > i and fn.param_types[i] \
@@ -1913,6 +2014,8 @@ class Analyzer:
                         fn.param_types[i] = Ty('Func', cands[0])
 
         for fn in self.functions.values():
+            if getattr(fn, 'is_extern', False):
+                continue
             body_scope = Scope(top_scope)
             for i, p in enumerate(fn.params):
                 body_scope.declare_var(p.name, fn.param_types[i], p, const=p.const)
@@ -2215,6 +2318,8 @@ class Analyzer:
             return self.type_check_expr(node.value, scope)
         if isinstance(node, ExprStmt):
             return self.type_check_expr(node.expr, scope)
+        if isinstance(node, ExternDecl):
+            return VOID   # registered in analyze(); nothing to check
         raise PoetError(f'unhandled statement {type(node).__name__}', node.line, node.col, 'semantic')
 
     def type_check_block(self, statements, scope):
@@ -2702,6 +2807,24 @@ class Analyzer:
                 if not (a.is_numeric() or a.kind == 'Any') or not (b.is_numeric() or b.kind == 'Any'):
                     raise PoetError('range() expects numeric arguments', node.line, node.col, 'semantic')
                 return Ty('List', INT)
+            if node.func in MATH_BUILTINS:
+                if node.func in ('pow', 'min', 'max'):
+                    if len(node.args) != 2:
+                        raise PoetError(f'{node.func}() expects exactly 2 arguments',
+                                        node.line, node.col, 'semantic')
+                elif len(node.args) != 1:
+                    raise PoetError(f'{node.func}() expects exactly 1 argument',
+                                    node.line, node.col, 'semantic')
+                ts = [self.type_check_expr(a, scope) for a in node.args]
+                for t in ts:
+                    if not (t.is_numeric() or t.kind == 'Any'):
+                        raise PoetError(f'{node.func}() expects numeric arguments (got {t})',
+                                        node.line, node.col, 'semantic')
+                if node.func == 'abs':
+                    return FLOAT if ts[0].kind == 'Float' else INT
+                if node.func in ('min', 'max'):
+                    return numeric_promote(ts[0], ts[1])
+                return FLOAT
             if node.func in BUILTINS_THREADS:
                 return self._thread_builtin_check(node, scope)
             if node.func in BUILTINS_MUTATORS:
@@ -2815,6 +2938,10 @@ class Analyzer:
                         raise PoetError(f"argument type {t} does not match list parameter "
                                         f"in call to '{node.func}'", node.line, node.col, 'semantic')
                     continue
+                if getattr(fn, 'annotated', None) and fn.annotated[i] and \
+                        p_ty is not None and t.kind != p_ty.kind:
+                    raise PoetError(f"argument type {t} does not match parameter type {p_ty} "
+                                    f"in call to '{node.func}'", node.line, node.col, 'semantic')
                 merged = join_types(p_ty, t)
                 if merged is None:
                     raise PoetError(f"argument type {t} does not match parameter type {p_ty} "
@@ -3643,6 +3770,7 @@ def _read_text(fh):
 C_RUNTIME = r'''#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 /* the scratch pool is thread-local: spawned tasks get their own pool, so
    string temporaries are built without any locking. The pool grows in
@@ -3904,6 +4032,21 @@ static double poet_div_f(double a, double b) {
     }
     return a / b;
 }
+
+/* ---- math builtins (pure; usable inside parallel kernels) ---- */
+static __int128 poet_abs_i(__int128 a) { return a < 0 ? -a : a; }
+static double poet_abs_f(double a) { return fabs(a); }
+static double poet_sqrt_f(double a) { return sqrt(a); }
+static double poet_exp_f(double a) { return exp(a); }
+static double poet_ln_f(double a) { return log(a); }
+static double poet_pow_f(double a, double b) { return pow(a, b); }
+static double poet_floor_f(double a) { return floor(a); }
+static double poet_ceil_f(double a) { return ceil(a); }
+static double poet_round_f(double a) { return round(a); }
+static __int128 poet_min_i(__int128 a, __int128 b) { return a < b ? a : b; }
+static __int128 poet_max_i(__int128 a, __int128 b) { return a > b ? a : b; }
+static double poet_min_f(double a, double b) { return a < b ? a : b; }
+static double poet_max_f(double a, double b) { return a > b ? a : b; }
 
 static __int128 poet_at(const __int128* a, long long i, long long n) {
     if (i < 0 || i >= n) {
@@ -4262,9 +4405,15 @@ static void poet_log_float(double v) { printf("%g\n", v); }
 static void poet_log_bool(int v) { printf("%s\n", v ? "true" : "false"); }
 static void poet_log_str(const char* v) { printf("%s\n", v); }
 
+/* Kernel slicing applies to both builds: POET_NO_THREADS drains the same
+   batch on the calling thread instead of the worker pool. */
+#define POET_POOL_SIZE 16
+#define POET_BATCH_SLICES (POET_POOL_SIZE * 4)
+
 /* ---- concurrency: spawn/join (isolated tasks) and pmap/preduce (pure
    parallel kernels). Tasks receive deep copies and cannot read globals,
    so they cannot race; the scratch pool is thread-local. ---- */
+#ifndef POET_NO_THREADS
 #if defined(_WIN32)
 #include <windows.h>
 typedef HANDLE poet_thread_t;
@@ -4305,8 +4454,7 @@ static void* poet_task_tramp(void* p) {
 #endif
 }
 
-static poet_h* poet_spawn_run(void (*fn)(void*), void* arg) {
-    poet_h* h = (poet_h*)poet_xmalloc(sizeof(poet_h));
+static poet_h* poet_spawn_run(poet_h* h, void (*fn)(void*), void* arg) {
     memset(h, 0, sizeof(*h));
     poet_task* tp = (poet_task*)poet_xmalloc(sizeof(poet_task));
     tp->fn = fn;
@@ -4409,11 +4557,6 @@ static void* poet_spawn_copy_args(void* src, size_t size) {
    one task and waits for that worker's done event. No shared queue: the
    kernels split into G disjoint slices, one per worker. */
 
-#define POET_POOL_SIZE 16
-/* oversubscription: kernels cut into more slices than workers; each worker
-   pulls the next unclaimed slice from a shared batch when it finishes, so
-   uneven slice costs still load-balance (like Go's work stealing) */
-#define POET_BATCH_SLICES (POET_POOL_SIZE * 4)
 #define POET_BATCH_TASK ((poet_pool_task*)1)   /* sentinel: "pull from the batch" */
 
 /* shared batch state for the current oversubscribed run */
@@ -4647,6 +4790,73 @@ static void poet_pool_run_all(int n, void (*fn)(void*), void** args) {
     }
 }
 
+#else
+/* POET_NO_THREADS: single-threaded fallback (WebAssembly and friends).
+   spawn runs its task synchronously; kernels run every slice on the
+   calling thread. Every helper keeps the threaded ABI, so generated
+   code is identical for both builds. */
+typedef struct {
+    int joined;
+    int has_ret;
+    int is_list;
+    __int128 ri;
+    double rf;
+    const char* rs;
+    void* rl;
+} poet_h;
+
+static poet_h* poet_spawn_run(poet_h* h, void (*fn)(void*), void* arg) {
+    memset(h, 0, sizeof(*h));
+    fn(arg);   /* synchronous: the task runs to completion here */
+    return h;
+}
+
+static void poet_join_common(poet_h* h) { (void)h; }
+static void poet_join_v(poet_h* h) { poet_join_common(h); }
+static __int128 poet_join_i(poet_h* h) { poet_join_common(h); return h->ri; }
+static double poet_join_f(poet_h* h) { poet_join_common(h); return h->rf; }
+static int poet_join_b(poet_h* h) { poet_join_common(h); return (int)h->ri; }
+static const char* poet_join_s(poet_h* h) { poet_join_common(h); return h->rs; }
+static void* poet_join_l(poet_h* h) { poet_join_common(h); return h->rl; }
+
+static void poet_store_ret_i(poet_h* h, __int128 v) { h->ri = v; h->has_ret = 1; }
+static void poet_store_ret_f(poet_h* h, double v) { h->rf = v; h->has_ret = 1; }
+static void poet_store_ret_b(poet_h* h, int v) { h->ri = (__int128)v; h->has_ret = 1; }
+static void poet_store_ret_s(poet_h* h, const char* v) { h->rs = v; h->has_ret = 1; }
+static void poet_store_ret_l(poet_h* h, void* header, size_t size, size_t elem_size) {
+    /* the task ran on this thread: allocations already live in the
+       global arena, only the stack-local header must be copied out */
+    (void)elem_size;
+    poet_li* dst = (poet_li*)poet_galloc(size);
+    memcpy(dst, header, size);
+    h->rl = dst;
+    h->is_list = 1;
+}
+static void poet_store_ret_ls(poet_h* h, poet_ls* src) {
+    poet_ls* dst = (poet_ls*)poet_galloc(sizeof(poet_ls));
+    dst->len = src->len;
+    dst->cap = src->len > 0 ? src->len : 4;
+    dst->data = (const char**)poet_galloc((size_t)dst->cap * sizeof(const char*));
+    for (long long i = 0; i < src->len; ++i) {
+        dst->data[i] = src->data[i];   /* this thread's pool: strings stay valid */
+    }
+    h->rl = dst;
+    h->is_list = 1;
+}
+
+static void* poet_spawn_copy_args(void* src, size_t size) {
+    (void)size;
+    return src;   /* no thread escape: the args live as long as the task */
+}
+
+static void poet_pool_run_all(int n, void (*fn)(void*), void** args) {
+    for (int k = 0; k < n; ++k) {
+        fn(args[k]);
+        poet_str_reset();
+    }
+}
+#endif   /* POET_NO_THREADS */
+
 /* ---- pmap/preduce cell: one element job's input and result ---- */
 typedef struct {
     void* list;          /* source list header (poet_l*) */
@@ -4664,23 +4874,6 @@ typedef struct {
     __int128* out;
     __int128 (*f)(__int128);
 } poet_pmap_ii_args;
-
-#if defined(_WIN32)
-static DWORD WINAPI poet_pmap_ii_run(LPVOID p) {
-#else
-static void* poet_pmap_ii_run(void* p) {
-#endif
-    poet_pmap_ii_args* a = (poet_pmap_ii_args*)p;
-    for (long long i = 0; i < a->len; ++i) {
-        a->out[i] = a->f(a->data[i]);
-    }
-    free(a);
-#if defined(_WIN32)
-    return 0;
-#else
-    return NULL;
-#endif
-}
 
 typedef struct {
     const __int128* data;
@@ -4970,23 +5163,6 @@ typedef struct {
     double (*f)(double);
 } poet_pmap_ff_args;
 
-#if defined(_WIN32)
-static DWORD WINAPI poet_pmap_ff_run(LPVOID p) {
-#else
-static void* poet_pmap_ff_run(void* p) {
-#endif
-    poet_pmap_ff_args* a = (poet_pmap_ff_args*)p;
-    for (long long i = 0; i < a->len; ++i) {
-        a->out[i] = a->f(a->data[i]);
-    }
-    free(a);
-#if defined(_WIN32)
-    return 0;
-#else
-    return NULL;
-#endif
-}
-
 typedef struct {
     const double* data;
     double* out;
@@ -5103,23 +5279,6 @@ typedef struct {
     const char** out;
     const char* (*f)(const char*);
 } poet_pmap_ss_args;
-
-#if defined(_WIN32)
-static DWORD WINAPI poet_pmap_ss_run(LPVOID p) {
-#else
-static void* poet_pmap_ss_run(void* p) {
-#endif
-    poet_pmap_ss_args* a = (poet_pmap_ss_args*)p;
-    for (long long i = 0; i < a->len; ++i) {
-        a->out[i] = a->f(a->data[i]);
-    }
-    free(a);
-#if defined(_WIN32)
-    return 0;
-#else
-    return NULL;
-#endif
-}
 
 typedef struct {
     const char* const* data;
@@ -5586,6 +5745,14 @@ class Codegen:
     # -- program --
     def emit(self, program):
         self.out.append(C_RUNTIME)
+        # extern declarations: the host provides these symbols (poet_ext_*)
+        for fn in self.a.functions.values():
+            if getattr(fn, 'is_extern', False):
+                ps = ', '.join(self.ty_c(pt) for pt in fn.param_types) or 'void'
+                self.line(f'extern {self.ty_c(fn.return_ty)} '
+                          f'poet_ext_{c_name(fn.name)}({ps});')
+        if any(getattr(fn, 'is_extern', False) for fn in self.a.functions.values()):
+            self.line('')
         self._scan_thread_kernels(program)
         self._scan_struct_lists(program)
 
@@ -5664,6 +5831,8 @@ class Codegen:
 
         # functions
         for fn in self.a.functions.values():
+            if getattr(fn, 'is_extern', False):
+                continue   # declared, not defined: the host links it
             self.emit_function(fn)
             self.line('')
 
@@ -6224,6 +6393,8 @@ class Codegen:
                 return
             self.line(f'{self.expr_c(expr)};')
             return
+        if isinstance(node, ExternDecl):
+            return   # prototype emitted in emit(); the host defines the symbol
         raise PoetError(f'unhandled statement {type(node).__name__}', node.line, node.col, 'semantic')
 
     def emit_dyn_list_init(self, name, ty, items):
@@ -6529,6 +6700,16 @@ class Codegen:
                 lt = getattr(node.args[0], '_ty')
                 sfx = self._list_suffix(lt)
                 return f'poet_remove_{sfx}(&{args[0]}, {args[1]})'
+            if node.func in MATH_BUILTINS:
+                if node.func == 'abs':
+                    t = getattr(node.args[0], '_ty', None) or INT
+                    return f'poet_abs_{"f" if t.kind == "Float" else "i"}({args[0]})'
+                if node.func in ('min', 'max'):
+                    t0 = getattr(node.args[0], '_ty', None) or INT
+                    t1 = getattr(node.args[1], '_ty', None) or INT
+                    sfx = 'f' if (t0.kind == 'Float' or t1.kind == 'Float') else 'i'
+                    return f'poet_{node.func}_{sfx}({args[0]}, {args[1]})'
+                return f'poet_{node.func}_f({", ".join(args)})'
             if node.func == 'ok':
                 return f'poet_ok({args[0]})'
             if node.func == 'fail':
@@ -6649,8 +6830,13 @@ class Codegen:
                     else:
                         parts.append(a_c)
                 cname = node.func.replace('.', '__') if '.' in node.func else node.func
+                if getattr(fn, 'is_extern', False):
+                    return f'poet_ext_{c_name(cname)}({", ".join(parts)})'
                 return f'{c_name(cname)}({", ".join(parts)})'
             cname = node.func.replace('.', '__') if '.' in node.func else node.func
+            fn2 = self.a.functions.get(node.func)
+            if fn2 is not None and getattr(fn2, 'is_extern', False):
+                return f'poet_ext_{c_name(cname)}({", ".join(args)})'
             return f'{c_name(cname)}({", ".join(args)})'
 
     def _emit_spawn(self, fn, node):
@@ -6676,8 +6862,9 @@ class Codegen:
             else:
                 defs.append(f'    {self.ty_c(ty)} {c_name(p.name)};')
         defs.append(f'}} {sname};')
-        # the handle join() reads
-        defs.append(f'static poet_h* {ret_cell};')
+        # the handle join() reads; a static struct so the task can write
+        # it as soon as it starts (no ordering race with the caller)
+        defs.append(f'static poet_h {ret_cell};')
 
         # entry point: unpack args, call the real function, store the result
         defs.append(f'static void {entry}(void* arg_) {{')
@@ -6701,26 +6888,26 @@ class Codegen:
                         else {'f': 'double', 's': 'const char*'}.get(sfx_r, '__int128'))
                 if sfx_r == 's':
                     # string elements live in the task's scratch
-                    defs.append(f'    poet_store_ret_ls({ret_cell}, &r);')
+                    defs.append(f'    poet_store_ret_ls(&{ret_cell}, &r);')
                 elif sfx_r.startswith('st_') and self._struct_has_strings(sfx_r[3:]):
                     defs.append(f'    {self._list_c_type(rt)} rd = poet_deepcopy_{sfx_r}(&r);')
-                    defs.append(f'    poet_store_ret_l({ret_cell}, &rd, '
+                    defs.append(f'    poet_store_ret_l(&{ret_cell}, &rd, '
                                 f'sizeof({self._list_c_type(rt)}), sizeof({et_r}));')
                 else:
-                    defs.append(f'    poet_store_ret_l({ret_cell}, &r, '
+                    defs.append(f'    poet_store_ret_l(&{ret_cell}, &r, '
                                 f'sizeof({self._list_c_type(rt)}), sizeof({et_r}));')
             elif rt is not None and rt.kind == 'Float':
                 defs.append(f'    {ret_c} r = {call};')
-                defs.append(f'    poet_store_ret_f({ret_cell}, r);')
+                defs.append(f'    poet_store_ret_f(&{ret_cell}, r);')
             elif rt is not None and rt.kind == 'Bool':
                 defs.append(f'    {ret_c} r = {call};')
-                defs.append(f'    poet_store_ret_b({ret_cell}, r);')
+                defs.append(f'    poet_store_ret_b(&{ret_cell}, r);')
             elif rt is not None and rt.kind == 'String':
                 defs.append(f'    {ret_c} r = {call};')
-                defs.append(f'    poet_store_ret_s({ret_cell}, r);')
+                defs.append(f'    poet_store_ret_s(&{ret_cell}, r);')
             else:
                 defs.append(f'    {ret_c} r = {call};')
-                defs.append(f'    poet_store_ret_i({ret_cell}, r);')
+                defs.append(f'    poet_store_ret_i(&{ret_cell}, r);')
         defs.append('}')
         self._spawn_defs.extend(defs)
         self._spawn_defs.append('')
@@ -6739,9 +6926,9 @@ class Codegen:
             else:
                 parts.append(f'.{c_name(p.name)} = {ac}')
         init = ', '.join(parts) if parts else '0'
-        return (f'({ret_cell} = poet_spawn_run({entry}, '
+        return (f'(poet_spawn_run(&{ret_cell}, {entry}, '
                 f'poet_spawn_copy_args(&({sname}){{ {init} }}, '
-                f'sizeof({sname}))), {ret_cell})')
+                f'sizeof({sname}))), &{ret_cell})')
 
         # the spawn expression: a static template struct filled with the
         # argument values, heap-copied for the task, ret cell returned
@@ -6757,9 +6944,9 @@ class Codegen:
             else:
                 parts.append(f'.{c_name(p.name)} = {ac}')
         init = ', '.join(parts) if parts else '0'
-        return (f'({ret_cell} = poet_spawn_run({entry}, '
+        return (f'(poet_spawn_run(&{ret_cell}, {entry}, '
                 f'poet_spawn_copy_args(&({sname}){{ {init} }}, '
-                f'sizeof({sname}))), {ret_cell})')
+                f'sizeof({sname}))), &{ret_cell})')
 
     def _emit_pmap(self, fname, sfx, rsfx, list_c):
         # pmap(f, list): Int, Float and String kernels exist; other pairs
@@ -6832,6 +7019,63 @@ class Codegen:
 # CLI
 # ---------------------------------------------------------------------------
 
+ABI_C_TYPES = {'Int': '__int128', 'Float': 'double', 'String': 'const char*',
+                'Bool': 'int'}
+
+
+def emit_abi_header(analyzer, path):
+    """Generate the C header for --abi: one prototype per pub function.
+    Parameters must carry annotations (f: x: Int > ...); the return type
+    must be a scalar the host can spell."""
+    protos = []
+    for name, fn in analyzer.functions.items():
+        if getattr(fn, 'is_extern', False):
+            continue
+        if not getattr(fn.node, 'pub', False):
+            continue
+        rt = fn.return_ty
+        if rt is None or rt.kind not in ABI_C_TYPES:
+            raise PoetError(
+                f"ABI function '{name}' has no fixed scalar return type"
+                + ('' if rt is None else f' (got {rt})'),
+                fn.node.line, fn.node.col, 'semantic')
+        ps = []
+        for i, p in enumerate(fn.params):
+            pt = fn.param_types[i] if i < len(fn.param_types) else None
+            if pt is None or pt.kind not in ABI_C_TYPES:
+                raise PoetError(
+                    f"ABI function '{name}' parameter '{p.name}' has no fixed type; "
+                    f'annotate it ({name}: {p.name}: Int > ... >)',
+                    fn.node.line, fn.node.col, 'semantic')
+            ps.append(ABI_C_TYPES[pt.kind])
+        if not ps:
+            ps = ['void']
+        protos.append(f'{ABI_C_TYPES[rt.kind]} {c_name(name)}({", ".join(ps)});')
+    base = os.path.splitext(os.path.basename(path))[0]
+    guard = 'POET_ABI_' + re.sub(r'[^A-Za-z0-9]', '_', base).upper()
+    lines = [
+        f'/* Generated by Poet from {os.path.basename(path)}. Do not edit. */',
+        f'#ifndef {guard}',
+        f'#define {guard}',
+        '',
+        '/* Poet C ABI.',
+        '   Int is a 128-bit integer: the host must be 64-bit gcc/clang.',
+        '   Returned strings live in Poet arena memory: valid until poet_reset().',
+        '   Call poet_run() once first if the program has top-level statements. */',
+        '',
+        '#ifdef __cplusplus',
+        'extern "C" {',
+        '#endif',
+        '',
+        'typedef __int128 poet_int;',
+        '',
+    ]
+    lines.extend(protos)
+    lines += ['', '#ifdef __cplusplus', '}', '#endif', '',
+              f'#endif  /* {guard} */', '']
+    return '\n'.join(lines) + '\n'
+
+
 def main():
     parser = argparse.ArgumentParser(description='Poet compiler (Poet -> C)')
     parser.add_argument('command', choices=['compile', 'run', 'check'], nargs='?', default='compile')
@@ -6841,6 +7085,10 @@ def main():
     parser.add_argument('-o', '--output', default=None, help='output executable')
     parser.add_argument('--run', action='store_true', help='run after building')
     parser.add_argument('--keep-c', action='store_true', help='keep the generated C file')
+    parser.add_argument('--abi', action='store_true',
+                        help='emit a C header (.h) for the pub functions and build an object file')
+    parser.add_argument('--no-threads', action='store_true',
+                        help='build with -DPOET_NO_THREADS (single-threaded runtime, e.g. WASM)')
     args = parser.parse_args()
 
     classpath = [d for d in args.classpath.split(os.pathsep) if d]
@@ -6860,6 +7108,7 @@ def main():
         if args.command == 'check':
             sys.exit(0)
         c_src = Codegen(analyzer, path).emit(program)
+        abi_header = emit_abi_header(analyzer, path) if args.abi else None
     except PoetError as e:
         if e.file is None:
             e.file = path
@@ -6882,6 +7131,21 @@ def main():
     # POET_CFLAGS lets the fuzz harness build with sanitizers
     # (-fsanitize=address,undefined) without changing the CLI surface.
     extra = os.environ.get('POET_CFLAGS', '').split()
+    if args.no_threads:
+        extra.append('-DPOET_NO_THREADS')
+    if args.abi:
+        out_obj = os.path.splitext(path)[0] + '.o'
+        header_path = os.path.splitext(path)[0] + '.h'
+        with open(header_path, 'w', encoding='utf-8') as fh:
+            fh.write(abi_header)
+        cmd = [cc, '-DPOET_NO_MAIN', '-c', c_file, '-o', out_obj] + extra
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0:
+            print(f'error[cc]: {cc} failed:', file=sys.stderr)
+            print(result.stderr, file=sys.stderr)
+            sys.exit(2)
+        print(f'abi: wrote {header_path}, {c_file}, {out_obj}')
+        sys.exit(0)
     cmd = [cc, c_file, '-o', out_exe] + extra
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
