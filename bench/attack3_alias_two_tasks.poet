@@ -1,0 +1,20 @@
+// ATTACK 3: aliasing one list into two spawned tasks.
+nums: (10, 20, 30, 40);
+
+pure a: l >
+  n: len(l);
+  n;
+>;
+
+pure b: l >
+  push(l, 99);
+  l[0];
+>;
+
+h1: spawn a(nums);
+h2: spawn b(nums);
+r1: join(h1);
+r2: join(h2);
+log(r1);
+log(r2);
+log(len(nums));

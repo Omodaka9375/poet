@@ -3281,6 +3281,21 @@ class Analyzer:
             elif isinstance(node, ListLit):
                 for it in node.items:
                     walk(it)
+            elif isinstance(node, Index):
+                # descend into the base: a global list read/written through
+                # an index or field access is still an external access
+                # (race hole, see bench/attack1b_write_shared.poet)
+                walk(node.base)
+                walk(node.index)
+            elif isinstance(node, Member):
+                walk(node.obj)
+            elif isinstance(node, StructInit):
+                for v in node.values:
+                    walk(v)
+            elif isinstance(node, InterpStr):
+                for kind, part in node.parts:
+                    if kind == 'expr':
+                        walk(part)
             elif isinstance(node, ExprStmt):
                 walk(node.expr)
             elif isinstance(node, ReturnStmt):
@@ -3303,11 +3318,23 @@ class Analyzer:
                 for st in node.body:
                     walk(st)
 
+        def ext_base(e):
+            """Resolve an Index/Member chain down to its base identifier."""
+            while isinstance(e, (Index, Member)):
+                e = e.base if isinstance(e, Index) else e.obj
+            return e if isinstance(e, Name) else None
+
         def check_external(stmt):
-            if isinstance(stmt, Binary) and stmt.op == '::' and isinstance(stmt.left, Name):
-                if stmt.left.name in self.top_vars or stmt.left.name in self.consts:
-                    errors.append(f"it assigns the external variable '{stmt.left.name}'")
-                return
+            if isinstance(stmt, Binary) and stmt.op == '::':
+                base = ext_base(stmt.left)
+                if base is not None:
+                    if base.name in self.top_vars or base.name in self.consts:
+                        errors.append(f"it assigns the external variable '{base.name}'")
+                    return
+                if isinstance(stmt.left, Name):
+                    if stmt.left.name in self.top_vars or stmt.left.name in self.consts:
+                        errors.append(f"it assigns the external variable '{stmt.left.name}'")
+                    return
             if isinstance(stmt, VarDecl) and getattr(stmt, '_is_assign', False):
                 if stmt.name in self.top_vars or stmt.name in self.consts:
                     errors.append(f"it assigns the external variable '{stmt.name}'")
@@ -3330,7 +3357,10 @@ class Analyzer:
             walk(st)
             check_external(st)
         if errors:
-            raise PoetError(f"function '{fn.name}' is declared pure but {errors[0]}",
+            # an assignment error is the clearer diagnosis when the same
+            # statement both reads and writes the external
+            msg = next((e for e in errors if e.startswith('it assigns')), errors[0])
+            raise PoetError(f"function '{fn.name}' is declared pure but {msg}",
                             fn.node.line, fn.node.col, 'semantic')
 
     # -- constant evaluation --

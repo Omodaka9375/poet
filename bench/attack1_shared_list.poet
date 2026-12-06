@@ -1,0 +1,13 @@
+// ATTACK 1: shared list between kernels - kernel reads a global list.
+shared: (1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+
+pure k: x >
+  // tries to read the global 'shared' inside the kernel
+  other: shared[0];
+  x + other;
+>;
+
+nums: ();
+for: i in range(0, 100) > push(nums, i); >;
+out: pmap(k, nums);
+log(out[3]);

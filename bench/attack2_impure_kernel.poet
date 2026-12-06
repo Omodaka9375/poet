@@ -1,0 +1,13 @@
+// ATTACK 2: impure kernel closure - kernel calls log() and writes a global.
+count: 0;
+
+pure k: x >
+  log("side effect");
+  count :: count + 1;
+  x * x;
+>;
+
+nums: ();
+for: i in range(0, 100) > push(nums, i); >;
+out: pmap(k, nums);
+log(out[3]);

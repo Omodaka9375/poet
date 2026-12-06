@@ -1,0 +1,28 @@
+// ATTACK 4 (bonus): kernel mutates the INPUT list parameter.
+// If pmap slices share the input buffer and the kernel writes it, this is
+// a real data race the purity check does not catch (param is not "external").
+pure k: x, idx >
+  // writes to the list it was mapped over is impossible via pmap signature,
+  // so instead: mutate a struct param list through dyn_set on a global? No -
+  // keep it simple: kernel that pushes onto a LIST-typed parameter is not
+  // reachable via pmap (list comes from the mapped source). This probes
+  // whether an index-assign on the param list compiles inside a pure fn.
+  x;
+>;
+
+// Real probe: pure fn that mutates its own parameter list, then spawn it
+// twice with the SAME list; args are deep-copied so this should be safe,
+// but check the compiler actually agrees.
+pure m: l >
+  if (len(l) > 0, l[0] :: l[0] + 1 : 0);
+  len(l);
+>;
+
+nums: (1, 2, 3);
+h1: spawn m(nums);
+h2: spawn m(nums);
+r1: join(h1);
+r2: join(h2);
+log(r1);
+log(r2);
+log(nums[0]);

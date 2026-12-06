@@ -286,7 +286,8 @@ fixed-size view; mutations inside the callee are rejected at compile time.
 
 `pure f: ... >` is opt-in and checked. A pure function body may not call
 `log`/`range` or any non-pure function, may not read non-const top-level
-variables, and may not assign external variables. `len` and `str` are
+variables (directly or through an index/field access), and may not assign
+external variables (including `g[i] :: ...` targets). `len` and `str` are
 pure. A pure function may be called from a const initializer.
 
 ## Built-ins

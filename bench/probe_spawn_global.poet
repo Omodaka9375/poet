@@ -1,0 +1,9 @@
+shared: (1, 2, 3);
+
+pure f: x >
+  shared[0] + x;
+>;
+
+h: spawn f(1);
+r: join(h);
+log(r);

@@ -1,0 +1,14 @@
+// ATTACK 1b: kernel WRITES the shared global list via index-assign.
+// If this compiles, pmap has a silent cross-thread write race.
+shared: (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
+
+pure k: x >
+  shared[0] :: shared[0] + 1;
+  x;
+>;
+
+nums: ();
+for: i in range(0, 1000) > push(nums, i); >;
+out: pmap(k, nums);
+log(shared[0]);
+log(out[3]);

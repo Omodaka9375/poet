@@ -77,6 +77,14 @@ ERROR_CASES = [
     ('x: 1;\nconst c: x;\n', "const 'c' depends on non-constant 'x'"),
     ('const a: b;\nconst b: a;\n', 'cyclic dependency: a -> b -> a'),
     ('pure bad: x >\n  log(x);\n>;\nbad(1);\n', "declared pure but it calls the non-pure builtin log()"),
+    # kernel touches a global through an index: must be rejected (was a
+    # silent data race, see bench/attack1b_write_shared.poet)
+    ('shared: (1, 2, 3);\npure bad: x >\n  shared[0] + x;\n>;\npmap(bad, (1, 2));\n',
+     "declared pure but it reads the non-constant variable 'shared'"),
+    ('shared: (1, 2, 3);\npure bad: x >\n  shared[0] :: shared[0] + 1;\n  x;\n>;\npmap(bad, (1, 2));\n',
+     "declared pure but it assigns the external variable 'shared'"),
+    ('g: 5;\npure bad: x >\n  g :: g + 1;\n  x;\n>;\npmap(bad, (1, 2));\n',
+     "declared pure but it assigns the external variable 'g'"),
     ('x: 1;\nconst x: 2;\n', "'x' is already declared"),
     ('log(nothing);\n', "variable 'nothing' is undefined"),
     ('log(missing(1));\n', "function 'missing' is undefined"),
