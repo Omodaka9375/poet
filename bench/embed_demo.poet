@@ -1,0 +1,27 @@
+// Embed demo: one run builds lists and strings; the host resets between
+// runs (bench/embed_host.c). Per-run allocation: a 300-element Int list
+// grown by push, a pmap result, a preduce fold, and a string concat.
+pure triple: x >
+  x * 3 + 1;
+>;
+
+pure add: a, b >
+  a + b;
+>;
+
+xs: ();
+i: 0;
+while (i < 300) >
+  push(xs, i * 2);
+  i :: i + 1;
+>;
+log(len(xs));
+
+m: pmap(triple, xs);
+log(len(m));
+
+s: preduce(add, xs);
+log(s);
+
+tag: "embed " + "run";
+log(tag);

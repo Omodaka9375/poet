@@ -258,10 +258,13 @@ element kind: `poet_li` Int, `poet_lf` Float, `poet_ls` String).
   `push(copy, ...)` does not affect the source).
 - Assignment `nums[i] :: v` is bounds-checked.
 
-Ownership stays deterministic: buffers are malloc'd and never freed
-(exit frees everything; a long-lived host process would wrap Poet code
-in an arena later), no GC, no destructors. Header structs are stack
-values; only `data` is heap.
+Ownership stays deterministic: buffers are bump-allocated from an arena
+and never freed during a run (exit reclaims everything; no GC, no
+destructors). Header structs are stack values; only `data` is heap.
+The program body is a re-runnable entry point `poet_run()`, and
+`poet_reset()` frees the whole arena at once, so a long-lived host can
+re-run the program any number of times with flat memory
+(bench/embed_host.c; define `POET_NO_MAIN` to link without a main).
 
 Restrictions (all compile-time errors):
 - `push`/`insert` into a `const` list, a static (`x!:`) list (fixed-size

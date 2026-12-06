@@ -289,8 +289,7 @@ You are number 61
 
 - **Compiled, not interpreted.** Every program becomes a native executable.
 - **No GC, no destructors.** Scalars and structs live on the stack; list
-  buffers are heap-allocated and reclaimed at exit. Ownership is
-  deterministic.
+  buffers are bump-allocated from an arena and reclaimed at exit.
 - **128-bit integers.** `Int` is `__int128`; `fib(100)` fits.
 - **Compile-time safety.** Const consistency, dependency-cycle detection,
   purity checking, bounds checks on fixed-size lists, and full structural
@@ -305,6 +304,11 @@ You are number 61
 
 Each safety claim above is backed by a runnable program in `bench/`, not
 prose:
+
+- `bench/embed_host.c` - the embeddable story: a host re-runs the Poet
+  program 3000 times. Without `poet_reset()` the arena grows (61 blocks);
+  with it, memory stays flat (0 blocks). `python tests/embed_test.py`
+  asserts it.
 
 - `bench/attack1b_write_shared.poet` - a kernel trying to write a global
   list through an index. The compiler rejects it with `[P0900]` before any

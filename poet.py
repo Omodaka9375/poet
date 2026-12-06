@@ -3671,22 +3671,70 @@ typedef struct { long long len; long long cap; __int128* data; } poet_li;
 typedef struct { long long len; long long cap; double* data; } poet_lf;
 typedef struct { long long len; long long cap; const char** data; } poet_ls;
 
-static void* poet_xmalloc(size_t n) {
-    void* p = malloc(n);
-    if (p == NULL) {
-        fprintf(stderr, "runtime error: out of memory\n");
-        exit(1);
+/* ---- arena: every Poet heap allocation lives in bump blocks ----
+   Nothing is freed during a run (the no-free contract is unchanged);
+   poet_reset() reclaims the whole arena at once, so a long-lived host
+   can re-run poet_run() any number of times with flat memory. */
+typedef struct poet_block_s { struct poet_block_s* next; size_t cap, used; } poet_block;
+static poet_block* poet_arena_head = NULL;
+
+static void* poet_amalloc(size_t n) {
+    n = (n + 15u) & ~(size_t)15u;
+    if (poet_arena_head == NULL ||
+            poet_arena_head->used + n > poet_arena_head->cap) {
+        size_t hdr = (sizeof(poet_block) + 15u) & ~(size_t)15u;
+        size_t cap = 1u << 20;   /* 1 MB blocks */
+        if (n + hdr > cap) {
+            cap = n + hdr;
+        }
+        poet_block* b = (poet_block*)malloc(hdr + cap);
+        if (b == NULL) {
+            fprintf(stderr, "runtime error: out of memory\n");
+            exit(1);
+        }
+        b->next = poet_arena_head;
+        b->cap = cap;
+        b->used = 0;
+        poet_arena_head = b;
     }
+    void* p = (void*)((char*)poet_arena_head + ((sizeof(poet_block) + 15u) & ~(size_t)15u)
+                      + poet_arena_head->used);
+    poet_arena_head->used += n;
     return p;
 }
 
-static void* poet_xrealloc(void* p, size_t n) {
-    void* q = realloc(p, n);
-    if (q == NULL) {
-        fprintf(stderr, "runtime error: out of memory\n");
-        exit(1);
+/* arena realloc: copy to a fresh bump; the old bytes are reclaimed at
+   the next reset, which is the arena contract */
+static void* poet_agrow(void* p, size_t old_n, size_t new_n) {
+    void* q = poet_amalloc(new_n);
+    if (p != NULL) {
+        memcpy(q, p, old_n < new_n ? old_n : new_n);
     }
     return q;
+}
+
+static int poet_arena_blocks(void) {
+    int n = 0;
+    for (poet_block* b = poet_arena_head; b != NULL; b = b->next) {
+        ++n;
+    }
+    return n;
+}
+
+/* reclaim the entire arena; call between poet_run() invocations */
+static void poet_reset(void) {
+    poet_block* b = poet_arena_head;
+    while (b != NULL) {
+        poet_block* next = b->next;
+        free(b);
+        b = next;
+    }
+    poet_arena_head = NULL;
+    poet_strbuf_len = 0;
+}
+
+static void* poet_xmalloc(size_t n) {
+    return poet_amalloc(n);
 }
 
 static char* poet_str_concat(const char* a, const char* b) {
@@ -3830,7 +3878,7 @@ static void poet_ensure_cap_i(poet_li* l, long long want) {
     if (l->cap >= want) return;
     long long cap = l->cap ? l->cap : 4;
     while (cap < want) cap *= 2;
-    l->data = poet_xrealloc(l->data, (size_t)cap * sizeof(__int128));
+    l->data = poet_agrow(l->data, (size_t)l->cap * sizeof(__int128), (size_t)cap * sizeof(__int128));
     l->cap = cap;
 }
 static void poet_push_i(poet_li* l, __int128 v) {
@@ -3884,7 +3932,7 @@ static void poet_ensure_cap_f(poet_lf* l, long long want) {
     if (l->cap >= want) return;
     long long cap = l->cap ? l->cap : 4;
     while (cap < want) cap *= 2;
-    l->data = poet_xrealloc(l->data, (size_t)cap * sizeof(double));
+    l->data = poet_agrow(l->data, (size_t)l->cap * sizeof(double), (size_t)cap * sizeof(double));
     l->cap = cap;
 }
 static void poet_push_f(poet_lf* l, double v) {
@@ -3938,7 +3986,7 @@ static void poet_ensure_cap_s(poet_ls* l, long long want) {
     if (l->cap >= want) return;
     long long cap = l->cap ? l->cap : 4;
     while (cap < want) cap *= 2;
-    l->data = poet_xrealloc(l->data, (size_t)cap * sizeof(char*));
+    l->data = poet_agrow(l->data, (size_t)l->cap * sizeof(char*), (size_t)cap * sizeof(char*));
     l->cap = cap;
 }
 static void poet_push_s(poet_ls* l, const char* v) {
@@ -4116,7 +4164,6 @@ static DWORD WINAPI poet_task_tramp(LPVOID p) {
 static void* poet_task_tramp(void* p) {
 #endif
     poet_task t = *(poet_task*)p;
-    free(p);
     t.fn(t.arg);
 #if defined(_WIN32)
     return 0;
@@ -5455,7 +5502,7 @@ class Codegen:
         # main; spawn entry points collected during main's generation are
         # inserted before main afterwards (C needs them at file scope)
         main_start = len(self.out)
-        self.line('int main(void) {')
+        self.line('void poet_run(void) {')
         self.indent = 1
 
         for node in program:
@@ -5472,12 +5519,22 @@ class Codegen:
                 continue
             self.emit_statement(node)
 
-        self.line('return 0;')
+        self.line('return;')
         self.indent = 0
         self.line('}')
         if self._spawn_defs:
             self.out[main_start:main_start] = self._spawn_defs
             self.out.insert(main_start + len(self._spawn_defs), '')
+        # the program body is a re-runnable entry point: a long-lived host
+        # calls poet_run() + poet_reset() in a loop (bench/embed_host.c);
+        # define POET_NO_MAIN to link against poet_run without a main
+        self.line('')
+        self.line('#ifndef POET_NO_MAIN')
+        self.line('int main(void) {')
+        self.line('    poet_run();')
+        self.line('    return 0;')
+        self.line('}')
+        self.line('#endif')
         return '\n'.join(self.out) + '\n'
 
     def _scan_struct_lists(self, program):
@@ -5525,7 +5582,7 @@ class Codegen:
         L('    if (l->cap >= want) return;')
         L('    long long cap = l->cap ? l->cap : 4;')
         L('    while (cap < want) cap *= 2;')
-        L(f'    l->data = poet_xrealloc(l->data, (size_t)cap * sizeof({et}));')
+        L(f'    l->data = poet_agrow(l->data, (size_t)l->cap * sizeof({et}), (size_t)cap * sizeof({et}));')
         L('    l->cap = cap;')
         L('}')
         L(f'static void poet_push_{sfx}({hs}* l, {et} v) {{')
