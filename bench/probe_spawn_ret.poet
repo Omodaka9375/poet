@@ -1,0 +1,25 @@
+// Probe: a spawn returning a list and a string. With per-task arenas the
+// task body's buffers would die with the task unless the ret store copies
+// them out. Expected: 4, 6, hello world
+mk: n >
+  xs: ();
+  j: 0;
+  while (j < n) >
+    push(xs, j * 2);
+    j :: j + 1;
+  >;
+  xs
+>;
+
+greet: name >
+  "hello " + name
+>;
+
+h: spawn mk(4);
+r: join(h);
+log(len(r));
+log(r[3]);
+
+h2: spawn greet("world");
+s: join(h2);
+log(s);

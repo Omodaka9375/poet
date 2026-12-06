@@ -309,6 +309,10 @@ prose:
   program 3000 times. Without `poet_reset()` the arena grows (61 blocks);
   with it, memory stays flat (0 blocks). `python tests/embed_test.py`
   asserts it.
+- `bench/spawn_demo.poet` - the per-task arena: one run spawns 2000
+  tasks, each building its own 200-element list; the task-internal
+  buffers are reclaimed as each task ends, so the global arena stays
+  flat. `python tests/spawn_arena_test.py` asserts it.
 
 - `bench/attack1b_write_shared.poet` - a kernel trying to write a global
   list through an index. The compiler rejects it with `[P0900]` before any

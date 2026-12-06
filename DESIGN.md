@@ -261,10 +261,14 @@ element kind: `poet_li` Int, `poet_lf` Float, `poet_ls` String).
 Ownership stays deterministic: buffers are bump-allocated from an arena
 and never freed during a run (exit reclaims everything; no GC, no
 destructors). Header structs are stack values; only `data` is heap.
-The program body is a re-runnable entry point `poet_run()`, and
-`poet_reset()` frees the whole arena at once, so a long-lived host can
-re-run the program any number of times with flat memory
-(bench/embed_host.c; define `POET_NO_MAIN` to link without a main).
+Spawned tasks get a per-task arena that is reclaimed when the task ends,
+so loops that spawn tasks do not grow memory (bench/spawn_demo.poet);
+spawn arguments and results are copied to the global arena, which lives
+until the host resets. The program body is a re-runnable entry point
+`poet_run()`, and `poet_reset()` frees the global arena at once, so a
+long-lived host can re-run the program any number of times with flat
+memory (bench/embed_host.c; define `POET_NO_MAIN` to link without a
+main).
 
 Restrictions (all compile-time errors):
 - `push`/`insert` into a `const` list, a static (`x!:`) list (fixed-size

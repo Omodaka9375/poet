@@ -1931,8 +1931,22 @@ class Analyzer:
                 if vt is not None and vt.kind != 'Any':
                     merged = join_types(node._ty, vt) if node._ty is not None else vt
                     node._ty = merged if merged is not None else vt
+                    info = top_scope.lookup_var(node.name)
+                    if info is not None:
+                        info.ty = node._ty
         # a second retype pass now that every variable's type is final: Name
         # and Index nodes pick up the refined list element types
+        self._retype_calls_stmt_all(self.program, top_scope)
+        # and propagate once more: a join over a handle variable only
+        # learns the task's return type in the second retype round
+        for node in self.program:
+            if isinstance(node, VarDecl) and node.value is not None:
+                vt = getattr(node.value, '_ty', None)
+                if vt is not None and vt.kind != 'Any':
+                    merged = join_types(node._ty, vt) if node._ty is not None else vt
+                    node._ty = merged if merged is not None else vt
+        # final refresh: Name references pick up the now-final var types
+        # (len/log on a joined list or string need the element kind)
         self._retype_calls_stmt_all(self.program, top_scope)
 
     def _retype_calls_stmt_all(self, statements, scope):
@@ -1985,6 +1999,16 @@ class Analyzer:
                 sf = getattr(spawn_call, '_spawn_fn', None)
                 if sf is not None and sf.return_ty is not None:
                     node._ty = sf.return_ty
+                elif isinstance(spawn_call, Name):
+                    info = scope.lookup_var(spawn_call.name)
+                    ht = info.ty if info is not None else None
+                    if ht is not None and ht.kind == 'Handle' and ht.element is not None:
+                        node._ty = ht.element
+            if node.func == 'spawn' and len(node.args) >= 1:
+                sf = self.functions.get(node.args[0].name) \
+                    if isinstance(node.args[0], Name) else None
+                if sf is not None and sf.return_ty is not None:
+                    node._ty = Ty('Handle', sf.return_ty)
             if node.func == 'pmap' and len(node.args) == 2:
                 sf = self.functions.get(node.args[0].name) \
                     if isinstance(node.args[0], Name) else None
@@ -1999,6 +2023,9 @@ class Analyzer:
         if isinstance(node, SpawnExpr):
             for a in node.args:
                 self._retype_calls_expr(a, scope)
+            sf = self.functions.get(node.fn)
+            if sf is not None and sf.return_ty is not None:
+                node._ty = Ty('Handle', sf.return_ty)
             return
         if isinstance(node, Binary):
             self._retype_calls_expr(node.left, scope)
@@ -2890,7 +2917,7 @@ class Analyzer:
         for arg in node.args:
             self.type_check_expr(arg, scope)
         node._spawn_fn = fn
-        return HANDLE
+        return Ty('Handle', fn.return_ty) if fn.return_ty is not None else HANDLE
 
     def _thread_builtin_check(self, node, scope):
         """Type-check the thread builtins.
@@ -2918,7 +2945,7 @@ class Analyzer:
             for arg in node.args[1:]:
                 self.type_check_expr(arg, scope)
             node._spawn_fn = fn
-            return Ty('Handle')
+            return Ty('Handle', fn.return_ty) if fn.return_ty is not None else Ty('Handle')
         if node.func == 'join':
             if len(node.args) != 1:
                 raise PoetError('join() expects exactly 1 argument',
@@ -2931,6 +2958,8 @@ class Analyzer:
             fn = getattr(spawn_call, '_spawn_fn', None)
             if fn is not None and fn.return_ty is not None:
                 return fn.return_ty
+            if ht.element is not None:
+                return ht.element
             # the task's return type is inferred later; retype pass fixes it
             return ANY
         if node.func == 'pmap':
@@ -3672,16 +3701,19 @@ typedef struct { long long len; long long cap; double* data; } poet_lf;
 typedef struct { long long len; long long cap; const char** data; } poet_ls;
 
 /* ---- arena: every Poet heap allocation lives in bump blocks ----
-   Nothing is freed during a run (the no-free contract is unchanged);
-   poet_reset() reclaims the whole arena at once, so a long-lived host
-   can re-run poet_run() any number of times with flat memory. */
+   Nothing is freed during a run (the no-free contract is unchanged).
+   Spawned tasks get a per-task arena (poet_task_arena) that is reclaimed
+   when the task ends, so loops that spawn tasks do not grow memory.
+   poet_reset() reclaims the global arena at once; a long-lived host calls
+   it between poet_run() invocations for flat memory. */
 typedef struct poet_block_s { struct poet_block_s* next; size_t cap, used; } poet_block;
-static poet_block* poet_arena_head = NULL;
+typedef struct poet_arena_s { poet_block* head; } poet_arena_s;
+static poet_arena_s poet_global_arena = { 0 };
+static POET_TLS poet_arena_s* poet_task_arena = NULL;
 
-static void* poet_amalloc(size_t n) {
+static void* poet_arena_alloc(poet_arena_s* a, size_t n) {
     n = (n + 15u) & ~(size_t)15u;
-    if (poet_arena_head == NULL ||
-            poet_arena_head->used + n > poet_arena_head->cap) {
+    if (a->head == NULL || a->head->used + n > a->head->cap) {
         size_t hdr = (sizeof(poet_block) + 15u) & ~(size_t)15u;
         size_t cap = 1u << 20;   /* 1 MB blocks */
         if (n + hdr > cap) {
@@ -3692,19 +3724,39 @@ static void* poet_amalloc(size_t n) {
             fprintf(stderr, "runtime error: out of memory\n");
             exit(1);
         }
-        b->next = poet_arena_head;
+        b->next = a->head;
         b->cap = cap;
         b->used = 0;
-        poet_arena_head = b;
+        a->head = b;
     }
-    void* p = (void*)((char*)poet_arena_head + ((sizeof(poet_block) + 15u) & ~(size_t)15u)
-                      + poet_arena_head->used);
-    poet_arena_head->used += n;
+    void* p = (void*)((char*)a->head + ((sizeof(poet_block) + 15u) & ~(size_t)15u)
+                      + a->head->used);
+    a->head->used += n;
     return p;
 }
 
+static void poet_arena_free(poet_arena_s* a) {
+    poet_block* b = a->head;
+    while (b != NULL) {
+        poet_block* next = b->next;
+        free(b);
+        b = next;
+    }
+    a->head = NULL;
+}
+
+static void* poet_amalloc(size_t n) {
+    return poet_arena_alloc(poet_task_arena ? poet_task_arena : &poet_global_arena, n);
+}
+
+/* caller-lifetime allocation: always the global arena, even when called
+   from inside a task (whose arena dies with the task) */
+static void* poet_galloc(size_t n) {
+    return poet_arena_alloc(&poet_global_arena, n);
+}
+
 /* arena realloc: copy to a fresh bump; the old bytes are reclaimed at
-   the next reset, which is the arena contract */
+   the next reset (or task end), which is the arena contract */
 static void* poet_agrow(void* p, size_t old_n, size_t new_n) {
     void* q = poet_amalloc(new_n);
     if (p != NULL) {
@@ -3713,23 +3765,18 @@ static void* poet_agrow(void* p, size_t old_n, size_t new_n) {
     return q;
 }
 
+/* live global-arena blocks (task arenas are transient and not counted) */
 static int poet_arena_blocks(void) {
     int n = 0;
-    for (poet_block* b = poet_arena_head; b != NULL; b = b->next) {
+    for (poet_block* b = poet_global_arena.head; b != NULL; b = b->next) {
         ++n;
     }
     return n;
 }
 
-/* reclaim the entire arena; call between poet_run() invocations */
+/* reclaim the global arena; call between poet_run() invocations */
 static void poet_reset(void) {
-    poet_block* b = poet_arena_head;
-    while (b != NULL) {
-        poet_block* next = b->next;
-        free(b);
-        b = next;
-    }
-    poet_arena_head = NULL;
+    poet_arena_free(&poet_global_arena);
     poet_strbuf_len = 0;
 }
 
@@ -3928,6 +3975,17 @@ static poet_li poet_copy_i(const poet_li* src) {
     return d;
 }
 
+/* caller-lifetime copy for spawn arguments: always the global arena,
+   safe when the spawner is itself a task */
+static poet_li poet_gcopy_i(const poet_li* src) {
+    poet_li d;
+    d.len = src->len;
+    d.cap = src->len > 0 ? src->len : 4;
+    d.data = poet_galloc((size_t)d.cap * sizeof(__int128));
+    if (src->len > 0) memcpy(d.data, src->data, (size_t)src->len * sizeof(__int128));
+    return d;
+}
+
 static void poet_ensure_cap_f(poet_lf* l, long long want) {
     if (l->cap >= want) return;
     long long cap = l->cap ? l->cap : 4;
@@ -3982,6 +4040,17 @@ static poet_lf poet_copy_f(const poet_lf* src) {
     return d;
 }
 
+/* caller-lifetime copy for spawn arguments: always the global arena,
+   safe when the spawner is itself a task */
+static poet_lf poet_gcopy_f(const poet_lf* src) {
+    poet_lf d;
+    d.len = src->len;
+    d.cap = src->len > 0 ? src->len : 4;
+    d.data = poet_galloc((size_t)d.cap * sizeof(double));
+    if (src->len > 0) memcpy(d.data, src->data, (size_t)src->len * sizeof(double));
+    return d;
+}
+
 static void poet_ensure_cap_s(poet_ls* l, long long want) {
     if (l->cap >= want) return;
     long long cap = l->cap ? l->cap : 4;
@@ -4032,6 +4101,17 @@ static poet_ls poet_copy_s(const poet_ls* src) {
     d.len = src->len;
     d.cap = src->len > 0 ? src->len : 4;
     d.data = poet_xmalloc((size_t)d.cap * sizeof(char*));
+    if (src->len > 0) memcpy(d.data, src->data, (size_t)src->len * sizeof(char*));
+    return d;
+}
+
+/* caller-lifetime copy for spawn arguments: always the global arena,
+   safe when the spawner is itself a task */
+static poet_ls poet_gcopy_s(const poet_ls* src) {
+    poet_ls d;
+    d.len = src->len;
+    d.cap = src->len > 0 ? src->len : 4;
+    d.data = poet_galloc((size_t)d.cap * sizeof(char*));
     if (src->len > 0) memcpy(d.data, src->data, (size_t)src->len * sizeof(char*));
     return d;
 }
@@ -4164,7 +4244,11 @@ static DWORD WINAPI poet_task_tramp(LPVOID p) {
 static void* poet_task_tramp(void* p) {
 #endif
     poet_task t = *(poet_task*)p;
+    poet_arena_s local = { 0 };
+    poet_task_arena = &local;   /* task body allocations die with the task */
     t.fn(t.arg);
+    poet_task_arena = NULL;
+    poet_arena_free(&local);
 #if defined(_WIN32)
     return 0;
 #else
@@ -4224,18 +4308,35 @@ static void* poet_join_l(poet_h* h) { poet_join_common(h); return h->rl; }
 static void poet_store_ret_i(poet_h* h, __int128 v) { h->ri = v; h->has_ret = 1; }
 static void poet_store_ret_f(poet_h* h, double v) { h->rf = v; h->has_ret = 1; }
 static void poet_store_ret_b(poet_h* h, int v) { h->ri = (__int128)v; h->has_ret = 1; }
-static void poet_store_ret_s(poet_h* h, const char* v) { h->rs = v; h->has_ret = 1; }
-static void poet_store_ret_l(poet_h* h, void* header, size_t size) {
-    void* copy = poet_xmalloc(size);
-    memcpy(copy, header, size);
-    h->rl = copy;
+static void poet_store_ret_s(poet_h* h, const char* v) {
+    /* the task thread's TLS scratch dies with the thread: copy to
+       caller-lifetime memory */
+    size_t n = strlen(v);
+    char* dst = (char*)poet_galloc(n + 1);
+    memcpy(dst, v, n + 1);
+    h->rs = dst;
+    h->has_ret = 1;
+}
+static void poet_store_ret_l(poet_h* h, void* header, size_t size, size_t elem_size) {
+    /* the task's arena dies with the task: copy header AND data into
+       caller-lifetime (global) memory */
+    poet_li* src = (poet_li*)header;
+    poet_li* dst = (poet_li*)poet_galloc(size);
+    memcpy(dst, src, size);
+    dst->data = poet_galloc((size_t)src->len * elem_size);
+    memcpy(dst->data, src->data, (size_t)src->len * elem_size);
+    h->rl = dst;
     h->is_list = 1;
 }
 
-static void* poet_spawn_copy_args(void* src, size_t size) {
-    void* dst = poet_xmalloc(size);
+static void* poet_galloc_and_copy(const void* src, size_t size) {
+    void* dst = poet_galloc(size);
     memcpy(dst, src, size);
     return dst;
+}
+
+static void* poet_spawn_copy_args(void* src, size_t size) {
+    return poet_galloc_and_copy(src, size);
 }
 
 /* ---- persistent worker pool for short parallel kernels ----
@@ -5631,6 +5732,16 @@ class Codegen:
         L(f'    if (src->len > 0) memcpy(d.data, src->data, (size_t)src->len * sizeof({et}));')
         L('    return d;')
         L('}')
+
+        # caller-lifetime copy for spawn arguments (see poet_gcopy_i)
+        L(f'static {hs} poet_gcopy_{sfx}(const {hs}* src) {{')
+        L(f'    {hs} d;')
+        L('    d.len = src->len;')
+        L('    d.cap = src->len > 0 ? src->len : 4;')
+        L(f'    d.data = ({et}*)poet_galloc((size_t)d.cap * sizeof({et}));')
+        L(f'    if (src->len > 0) memcpy(d.data, src->data, (size_t)src->len * sizeof({et}));')
+        L('    return d;')
+        L('}')
         # struct kernels: pmap (1-arg) and preduce (2-arg), generic over the
         # struct element type; the kernel adapters are emitted per function
         L(f'typedef struct {{ const {et}* data; {et}* out; long long start; long long len; {et} (*f)({et}); }} poet_pmap_{sfx}_slice;')
@@ -6492,8 +6603,11 @@ class Codegen:
             rt = fn.return_ty
             if rt is not None and rt.kind == 'List':
                 defs.append(f'    {self._list_c_type(rt)} r = {call};')
+                sfx_r = self._list_suffix(rt)
+                et_r = (f'poet_s_{sfx_r[3:]}' if sfx_r.startswith('st_')
+                        else {'f': 'double', 's': 'const char*'}.get(sfx_r, '__int128'))
                 defs.append(f'    poet_store_ret_l({ret_cell}, &r, '
-                            f'sizeof({self._list_c_type(rt)}));')
+                            f'sizeof({self._list_c_type(rt)}), sizeof({et_r}));')
             elif rt is not None and rt.kind == 'Float':
                 defs.append(f'    {ret_c} r = {call};')
                 defs.append(f'    poet_store_ret_f({ret_cell}, r);')
@@ -6518,7 +6632,7 @@ class Codegen:
             if ty is not None and ty.kind == 'List':
                 sfx = self._list_suffix(ty)
                 if isinstance(a_node, Name):
-                    parts.append(f'.{c_name(p.name)} = poet_copy_{sfx}(&{ac})')
+                    parts.append(f'.{c_name(p.name)} = poet_gcopy_{sfx}(&{ac})')
                 else:
                     parts.append(f'.{c_name(p.name)} = {ac}')
             else:
@@ -6536,7 +6650,7 @@ class Codegen:
             if ty is not None and ty.kind == 'List':
                 sfx = self._list_suffix(ty)
                 if isinstance(a_node, Name):
-                    parts.append(f'.{c_name(p.name)} = poet_copy_{sfx}(&{ac})')
+                    parts.append(f'.{c_name(p.name)} = poet_gcopy_{sfx}(&{ac})')
                 else:
                     parts.append(f'.{c_name(p.name)} = {ac}')
             else:

@@ -1,0 +1,29 @@
+// Spawn-loop demo: ONE run spawns 2000 tasks, each building its own
+// 200-element list. With per-task arenas the task-internal buffers are
+// reclaimed when each task ends, so the global arena stays flat.
+// Expected sum: 200 * sum(i, 0..1999) + 2000 * sum(j, 0..199) = 439600000
+job: x >
+  xs: ();
+  j: 0;
+  while (j < 200) >
+    push(xs, x + j);
+    j :: j + 1;
+  >;
+  acc: 0;
+  k: 0;
+  while (k < len(xs)) >
+    acc :: acc + xs[k];
+    k :: k + 1;
+  >;
+  acc
+>;
+
+total: 0;
+i: 0;
+while (i < 2000) >
+  h: spawn job(i);
+  r: join(h);
+  total :: total + r;
+  i :: i + 1;
+>;
+log(total);
