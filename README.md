@@ -255,6 +255,51 @@ Kernels run on a persistent worker pool (no per-call thread creation);
 small lists run inline. The benchmark suite measures both a trivial and a
 heavy kernel: the heavy kernel reaches 4.7x over the sequential loop.
 
+### Math builtins
+
+`sqrt exp ln pow abs floor ceil round min max` are pure and usable inside
+kernels and spawned tasks. `abs`/`min`/`max` keep `Int` arguments as `Int`.
+
+```text
+pure root: x >
+  sqrt(x);
+>;
+
+vals: (4.0, 9.0, 16.0);
+r: pmap(root, vals);
+log(r[1]);           3
+```
+
+### Embedding: `--abi`, `extern`, `--no-threads`
+
+Poet compiles to plain C, so it links into anything. Three flags cover the
+host sides:
+
+- **`--abi`** emits `<name>.h` plus an object file: one C prototype per
+  `pub` function. Parameter annotations pin the types (`pub square:
+  x: Int > x * x >;`); `Int` maps to `__int128` (64-bit gcc/clang), `Float`
+  to `double`, `String` to `const char*` (arena-owned, valid until
+  `poet_reset()`).
+- **`extern name: Ret(Types);`** declares a symbol the host provides;
+  calls compile to `poet_ext_name(...)` and the host links it. Externs are
+  never `pure`.
+- **`--no-threads`** builds the single-threaded runtime (`-DPOET_NO_THREADS`):
+  spawn runs synchronously, kernels drain slices on the calling thread.
+  Same generated code, no thread API in the preprocessed output - the
+  WebAssembly path.
+
+```text
+// mathlib.poet
+pub square: x: Int >
+  x * x;
+>;
+```
+
+```text
+python poet.py compile mathlib.poet --abi
+clang app.c mathlib.o -o app
+```
+
 ### Constants
 
 ```text

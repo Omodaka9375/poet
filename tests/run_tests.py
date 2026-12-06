@@ -56,6 +56,10 @@ GOLDEN = [
      'value is 84\nstored: value is 84\n', ''),
     # pmap/preduce: pure kernels over lists (parallel C wrappers)
     ('threads1.poet', '2\n10\n15\n', ''),
+    # kernels over push-refined lists: the element type is still Any while
+    # top-level initializers are checked, so these sites are re-run after
+    # the statements refine it (regression for P1210 on pmap(id_, vals))
+    ('kernels.poet', 'x\n3\n60\n20\n', ''),
     # spawn/join: a task with a deep-copied list argument runs on its own
     # thread; join returns the task's result
     ('threads2.poet', '55\n', ''),

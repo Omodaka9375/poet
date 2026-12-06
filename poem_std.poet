@@ -1,0 +1,3 @@
+// poem_std.poet - shared state for translated poems
+them: 3;      // defs: [few] = 3 roses
+i_do: 0;      // defs: [what] [do] I [do]

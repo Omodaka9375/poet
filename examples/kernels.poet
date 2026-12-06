@@ -1,0 +1,29 @@
+pure id_: s >
+  s;
+>;
+pure addk: a, b >
+  a + b;
+>;
+pure gt2: x >
+  if (x > 2, true : false);
+>;
+base: "x";
+vals: ();
+i: 0;
+while (i < 3) >
+  push(vals, base);
+  i :: i + 1;
+>;
+r: pmap(id_, vals);
+log(r[0]);
+log(len(r));
+
+ns: ();
+j: 0;
+while (j < 4) >
+  push(ns, j * 10);
+  j :: j + 1;
+>;
+log(preduce(addk, ns));
+f: pfilter(gt2, ns);
+log(f[1]);

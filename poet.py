@@ -1396,6 +1396,7 @@ class Analyzer:
         self.current_fn = None
         self.loop_depth = 0
         self._pending_member_inits = []
+        self._pending_kernels = []
 
     # -- imports --
     def resolve_imports(self, program, visited, import_stack):
@@ -1574,6 +1575,13 @@ class Analyzer:
             if isinstance(node, (ConstDecl, FuncDecl, ImportStmt)):
                 continue
             self.type_check_statement(node, top_scope)
+
+        # push-refined lists: a kernel whose list element was still Any in
+        # the initializer pass is re-run now that the statements (and their
+        # push refinements) are final, so the kernel parameter pins.
+        pending, self._pending_kernels = self._pending_kernels, []
+        for knode in pending:
+            self._thread_builtin_check(knode, top_scope)
 
         # functions: collect call sites, infer param types, check bodies
         self._infer_and_check_functions(top_scope)
@@ -3000,6 +3008,19 @@ class Analyzer:
                 walk(st)
         return names
 
+    def _defer_kernel(self, node, fname, lt):
+        """pmap/pfilter/preduce over a push-refined list: top-level
+        initializers are type-checked before the statements run, so the
+        list element was still Any here. Remember the site; analyze()
+        re-runs it after the statements have refined the element type,
+        which pins the kernel parameter."""
+        fn = self.functions.get(fname)
+        if fn is None or len(fn.params) != 1 or getattr(fn, 'is_extern', False):
+            return
+        if fn.param_types[0].kind == 'Any' and lt.kind == 'List' and \
+                (lt.element is None or lt.element.kind == 'Any'):
+            self._pending_kernels.append(node)
+
     def _refine_list_elem(self, arg, elem, scope):
         """Refine a bare element (Any) list variable on first push/insert."""
         if not isinstance(arg, Name):
@@ -3119,6 +3140,7 @@ class Analyzer:
                 raise PoetError(f'pmap() expects a list (got {lt})',
                                 node.line, node.col, 'semantic')
             elem = lt.element if lt.element is not None else ANY
+            self._defer_kernel(node, fname, lt)
             if lt.kind == 'List':
                 merged = join_types(elem, fn.return_ty if fn.return_ty else ANY)
                 if merged is None:
@@ -3169,6 +3191,7 @@ class Analyzer:
                 raise PoetError(f'pfilter() expects a list (got {lt})',
                                 node.line, node.col, 'semantic')
             elem = lt.element if lt.element is not None else ANY
+            self._defer_kernel(node, fname, lt)
             if lt.kind == 'List':
                 if fn.param_types and fn.param_types[0] is not None \
                         and fn.param_types[0].kind == 'Any':
@@ -3205,6 +3228,7 @@ class Analyzer:
             raise PoetError(f'preduce() expects a list (got {lt})',
                             node.line, node.col, 'semantic')
         elem = lt.element if lt.element is not None else ANY
+        self._defer_kernel(node, fname, lt)
         # a kernel with no direct call sites keeps Any params; the list's
         # element type pins them so the body type-checks
         for k in (0, 1):

@@ -1,4 +1,4 @@
-pure id_: s: String >
+pure id_: s >
   s;
 >;
 
