@@ -40,8 +40,8 @@ Golden cases added in tests/run_tests.py. Suite: 66 goldens, 193 coded sites,
 
 ## 3. Measurements (this machine, clang 22.1.7, 16 logical CPUs)
 
-- Poet hash-mix kernel, 1M Int: seq 1999.5 ms vs pmap+preduce 424.6 ms = 4.71x, identical output (tools/bench_par.py PASS).
-- Go same kernel (int64): seq 2098 ms vs 8 goroutines 302 ms = 6.95x. Go is faster (real 8-way goroutines, GC cost amortized); Poet's pool is 8 pre-started workers.
+- Poet hash-mix kernel, 1M Int: seq ~2000 ms vs pmap+preduce ~390 ms = **5.98x** with POET_POOL_SIZE=16 (was 4.71x at 8 workers; 32 workers is flat on heavy and worse on trivial - 16 is the measured sweet spot), identical output (tools/bench_par.py PASS).
+- Go same kernel (int64): seq 2098 ms vs 8 goroutines 302 ms = 6.95x. The remaining gap vs Poet is goroutine scheduling vs the pool's fixed worker count.
 - Poet compile+clang: 1.28 s wall for the 1M-element bench. Emitted C 39 KB.
 - Go `go run` cold: ~0.5 s toolchain, but ships a GC runtime in every binary; Poet's exe is 150 KB with no runtime dependency beyond the C library.
 

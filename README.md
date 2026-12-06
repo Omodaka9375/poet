@@ -251,7 +251,7 @@ All of it is checked at compile time:
 - `pmap`/`preduce`/`pfilter` results are identical to their sequential
   equivalents; the parallel benchmark asserts it.
 
-Kernels run on a persistent 8-worker pool (no per-call thread creation);
+Kernels run on a persistent worker pool (no per-call thread creation);
 small lists run inline. The benchmark suite measures both a trivial and a
 heavy kernel: the heavy kernel reaches 4.7x over the sequential loop.
 

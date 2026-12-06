@@ -4087,7 +4087,7 @@ static void* poet_spawn_copy_args(void* src, size_t size) {
    one task and waits for that worker's done event. No shared queue: the
    kernels split into G disjoint slices, one per worker. */
 
-#define POET_POOL_SIZE 8
+#define POET_POOL_SIZE 16
 
 typedef struct {
     void (*fn)(void*);
