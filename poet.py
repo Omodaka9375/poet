@@ -4282,7 +4282,11 @@ static poet_li poet_pmap_ii(void (*unused)(void*), poet_li* src,
         slices[k].f = f;
         args[k] = &slices[k];
     }
-    poet_pool_run_all(g, poet_pmap_ii_slice_run, args);
+    if (g > 1) {
+        poet_pool_run_all(g, poet_pmap_ii_slice_run, args);
+    } else {
+        poet_pmap_ii_slice_run(&slices[0]);
+    }
     return out;
 }
 
@@ -4316,20 +4320,92 @@ static void poet_pfilter_run(void* p) {
     *a->out_len = kept;
 }
 
+typedef struct {
+    void* data;
+    void* out;
+    long long start;
+    long long len;
+    long long kept;
+    int (*tramp)(void*, long long);
+    void* f;
+    size_t elem_size;
+} poet_pfilter_slice;
+
+static void poet_pfilter_slice_run(void* p) {
+    poet_pfilter_slice* s = (poet_pfilter_slice*)p;
+    char* dst = (char*)s->out;
+    const char* src = (const char*)s->data;
+    long long kept = 0;
+    for (long long i = 0; i < s->len; ++i) {
+        if (s->tramp(s->f, (long long)(src + (size_t)(s->start + i) * s->elem_size))) {
+            memcpy(dst + (size_t)(s->start + kept) * s->elem_size,
+                   src + (size_t)(s->start + i) * s->elem_size, s->elem_size);
+            ++kept;
+        }
+    }
+    s->kept = kept;
+}
+
 static void* poet_pfilter_common(void* data, long long len, void* out,
                                  long long* out_len,
                                  int (*tramp)(void*, long long), void* f,
                                  size_t elem_size) {
-    poet_pfilter_args a;
-    a.data = data;
-    a.len = len;
-    a.out = out;
-    a.out_len = out_len;
-    a.tramp = tramp;
-    a.f = f;
-    a.elem_size = elem_size;
-    void* arg_ptr = &a;
-    poet_pool_run_all(1, poet_pfilter_run, &arg_ptr);
+    if (len < POET_POOL_SIZE * 2) {
+        /* small list: the filter is cheaper than the pool round trip;
+           run it inline on the caller's thread */
+        poet_pfilter_slice one;
+        one.data = data;
+        one.out = out;
+        one.start = 0;
+        one.len = len;
+        one.kept = 0;
+        one.tramp = tramp;
+        one.f = f;
+        one.elem_size = elem_size;
+        poet_pfilter_slice_run(&one);
+        *out_len = one.kept;
+        return out;
+    }
+    /* big list: G disjoint slices filtered in parallel on the pool, then
+       the partial results are compacted in order (each slice wrote its
+       kept elements at its own start offset, so no cross-slice races) */
+    int g = POET_POOL_SIZE;
+    long long chunk = (len + g - 1) / g;
+    poet_pfilter_slice slices[POET_POOL_SIZE];
+    void* args[POET_POOL_SIZE];
+    int used = 0;
+    for (int k = 0; k < g; ++k) {
+        long long start = (long long)k * chunk;
+        long long slen = len - start;
+        if (slen > chunk) slen = chunk;
+        if (slen <= 0) break;
+        slices[used].data = data;
+        slices[used].out = out;
+        slices[used].start = start;
+        slices[used].len = slen;
+        slices[used].kept = 0;
+        slices[used].tramp = tramp;
+        slices[used].f = f;
+        slices[used].elem_size = elem_size;
+        args[used] = &slices[used];
+        ++used;
+    }
+    poet_pool_run_all(used, poet_pfilter_slice_run, args);
+    /* compact: slice k's kept elements sit at [start, start+kept) but the
+       final list must be dense, so move each slice's block down to the
+       running total (memmove handles overlap) */
+    char* base = (char*)out;
+    long long total = 0;
+    for (int k = 0; k < used; ++k) {
+        if (slices[k].kept == 0) continue;
+        if (slices[k].start != total) {
+            memmove(base + (size_t)total * elem_size,
+                    base + (size_t)slices[k].start * elem_size,
+                    (size_t)slices[k].kept * elem_size);
+        }
+        total += slices[k].kept;
+    }
+    *out_len = total;
     return out;
 }
 
@@ -4511,7 +4587,11 @@ static poet_lf poet_pmap_ff(void (*unused)(void*), poet_lf* src,
         slices[k].f = f;
         args[k] = &slices[k];
     }
-    poet_pool_run_all(g, poet_pmap_ff_slice_run, args);
+    if (g > 1) {
+        poet_pool_run_all(g, poet_pmap_ff_slice_run, args);
+    } else {
+        poet_pmap_ff_slice_run(&slices[0]);
+    }
     return out;
 }
 
@@ -4639,7 +4719,11 @@ static poet_ls poet_pmap_ss(void (*unused)(void*), poet_ls* src,
             slices[k].f = f;
             args[k] = &slices[k];
         }
-        poet_pool_run_all(g, poet_pmap_ss_slice_run, args);
+        if (g > 1) {
+            poet_pool_run_all(g, poet_pmap_ss_slice_run, args);
+        } else {
+            poet_pmap_ss_slice_run(&slices[0]);
+        }
         /* the kernel threads built strings in their own thread-local pools,
            which die with the threads: copy every result into this thread's
            pool before returning */
@@ -5236,7 +5320,11 @@ class Codegen:
         L('        slices[k].f = f;')
         L('        args[k] = &slices[k];')
         L('    }')
-        L(f'    poet_pool_run_all(g, poet_pmap_{sfx}_slice_run, args);')
+        L('    if (g > 1) {')
+        L(f'        poet_pool_run_all(g, poet_pmap_{sfx}_slice_run, args);')
+        L('    } else {')
+        L(f'        poet_pmap_{sfx}_slice_run(&slices[0]);')
+        L('    }')
         L('    return out;')
         L('}')
         L(f'static int poet_pfilter_{sfx}_tramp(void* fp, long long ep) {{')

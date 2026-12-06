@@ -321,7 +321,8 @@ possible, and the compiler enforces the rules statically.
   any thread with no synchronization. `pmap` returns a new list;
   `preduce` folds to a single value (a two-phase tree reduce: G slices
   folded in parallel, then the G partials combined serially);
-  `pfilter` keeps the elements where a Bool predicate holds.
+  `pfilter` keeps the elements where a Bool predicate holds (G slices
+  filtered in parallel, then compacted in order).
 - A **persistent worker pool** (POET_POOL_SIZE workers, started lazily
   on the first kernel call) executes every kernel slice, so repeated
   pmap/preduce/pfilter calls never pay thread creation again. Kernels
