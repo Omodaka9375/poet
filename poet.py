@@ -4088,6 +4088,31 @@ static void* poet_spawn_copy_args(void* src, size_t size) {
    kernels split into G disjoint slices, one per worker. */
 
 #define POET_POOL_SIZE 16
+/* oversubscription: kernels cut into more slices than workers; each worker
+   pulls the next unclaimed slice from a shared batch when it finishes, so
+   uneven slice costs still load-balance (like Go's work stealing) */
+#define POET_BATCH_SLICES (POET_POOL_SIZE * 4)
+#define POET_BATCH_TASK ((poet_pool_task*)1)   /* sentinel: "pull from the batch" */
+
+/* shared batch state for the current oversubscribed run */
+static void (*poet_batch_fn)(void*) = 0;
+static void** poet_batch_args = 0;
+static long poet_batch_n = 0;
+#if defined(_WIN32)
+static volatile long poet_batch_next = 0;
+#else
+static long poet_batch_next = 0;
+#endif
+
+#if defined(_WIN32)
+static long poet_batch_claim(void) {
+    return InterlockedIncrement((volatile LONG*)&poet_batch_next) - 1;
+}
+#else
+static long poet_batch_claim(void) {
+    return __atomic_fetch_add(&poet_batch_next, 1, __ATOMIC_RELAXED);
+}
+#endif
 
 typedef struct {
     void (*fn)(void*);
@@ -4130,6 +4155,26 @@ static void* poet_pool_worker_run(void* p) {
 #endif
         poet_pool_task* t = w->task;
         w->task = NULL;
+        if (t == POET_BATCH_TASK) {
+            /* oversubscribed batch: claim and run slices until empty */
+            for (;;) {
+                long idx = poet_batch_claim();
+                if (idx >= poet_batch_n) {
+                    break;
+                }
+                poet_batch_fn(poet_batch_args[idx]);
+            }
+#if defined(_WIN32)
+            SetEvent(w->done_ev);
+#else
+            pthread_mutex_lock(&w->mu);
+            w->done = 1;
+            w->has_task = 0;
+            pthread_cond_broadcast(&w->cv);
+            pthread_mutex_unlock(&w->mu);
+#endif
+            continue;
+        }
         if (t == NULL) {
             break;   /* NULL task: shut the worker down */
         }
@@ -4206,12 +4251,44 @@ static void poet_pool_submit(int k, poet_pool_task* t) {
 #endif
 }
 
-/* post n tasks to workers 0..n-1 and wait for every one of them */
+/* post n tasks and wait for all of them. n may exceed the worker count:
+   extra slices sit in a shared batch and every worker pulls the next
+   unclaimed slice when it finishes. */
 static void poet_pool_run_all(int n, void (*fn)(void*), void** args) {
     poet_pool_init();
     poet_pool_task tasks[POET_POOL_SIZE];
     if (n > POET_POOL_SIZE) {
-        n = POET_POOL_SIZE;
+        poet_batch_fn = fn;
+        poet_batch_args = args;
+        poet_batch_n = n;
+        poet_batch_next = 0;
+        for (int k = 0; k < POET_POOL_SIZE; ++k) {
+            poet_pool_worker* w = &poet_pool[k];
+            w->task = POET_BATCH_TASK;
+#if defined(_WIN32)
+            SetEvent(w->wake);
+#else
+            pthread_mutex_lock(&w->mu);
+            w->done = 0;
+            w->has_task = 1;
+            pthread_cond_signal(&w->cv);
+            pthread_mutex_unlock(&w->mu);
+#endif
+        }
+        for (int k = 0; k < POET_POOL_SIZE; ++k) {
+            poet_pool_worker* w = &poet_pool[k];
+#if defined(_WIN32)
+            WaitForSingleObject(w->done_ev, INFINITE);
+#else
+            pthread_mutex_lock(&w->mu);
+            while (!w->done) {
+                pthread_cond_wait(&w->cv, &w->mu);
+            }
+            w->has_task = 0;
+            pthread_mutex_unlock(&w->mu);
+#endif
+        }
+        return;
     }
     for (int k = 0; k < n; ++k) {
         tasks[k].fn = fn;
@@ -4306,12 +4383,12 @@ static poet_li poet_pmap_ii(void (*unused)(void*), poet_li* src,
     if (src->len == 0) {
         return out;
     }
-    int g = src->len >= POET_POOL_SIZE * 2 ? POET_POOL_SIZE
+    int g = src->len >= POET_BATCH_SLICES ? POET_BATCH_SLICES
                                            : (int)((src->len + 1) / 2);
     if (g < 1) g = 1;
     long long chunk = (src->len + g - 1) / g;
-    poet_pmap_ii_slice slices[POET_POOL_SIZE];
-    void* args[POET_POOL_SIZE];
+    poet_pmap_ii_slice slices[POET_BATCH_SLICES];
+    void* args[POET_BATCH_SLICES];
     for (int k = 0; k < g; ++k) {
         long long start = (long long)k * chunk;
         long long len = src->len - start;
@@ -4410,10 +4487,10 @@ static void* poet_pfilter_common(void* data, long long len, void* out,
     /* big list: G disjoint slices filtered in parallel on the pool, then
        the partial results are compacted in order (each slice wrote its
        kept elements at its own start offset, so no cross-slice races) */
-    int g = POET_POOL_SIZE;
+    int g = POET_BATCH_SLICES;
     long long chunk = (len + g - 1) / g;
-    poet_pfilter_slice slices[POET_POOL_SIZE];
-    void* args[POET_POOL_SIZE];
+    poet_pfilter_slice slices[POET_BATCH_SLICES];
+    void* args[POET_BATCH_SLICES];
     int used = 0;
     for (int k = 0; k < g; ++k) {
         long long start = (long long)k * chunk;
@@ -4535,10 +4612,10 @@ static __int128 poet_preduce_ii(__int128 (*f)(__int128, __int128),
     }
     /* two-phase tree reduce: fold G disjoint slices in parallel, then
        combine the G partial results serially */
-    int g = POET_POOL_SIZE;
+    int g = POET_BATCH_SLICES;
     long long chunk = (src->len + g - 1) / g;
-    poet_preduce_ii_slice slices[POET_POOL_SIZE];
-    void* args[POET_POOL_SIZE];
+    poet_preduce_ii_slice slices[POET_BATCH_SLICES];
+    void* args[POET_BATCH_SLICES];
     for (int k = 0; k < g; ++k) {
         long long start = (long long)k * chunk;
         long long len = src->len - start;
@@ -4611,12 +4688,12 @@ static poet_lf poet_pmap_ff(void (*unused)(void*), poet_lf* src,
     if (src->len == 0) {
         return out;
     }
-    int g = src->len >= POET_POOL_SIZE * 2 ? POET_POOL_SIZE
+    int g = src->len >= POET_BATCH_SLICES ? POET_BATCH_SLICES
                                            : (int)((src->len + 1) / 2);
     if (g < 1) g = 1;
     long long chunk = (src->len + g - 1) / g;
-    poet_pmap_ff_slice slices[POET_POOL_SIZE];
-    void* args[POET_POOL_SIZE];
+    poet_pmap_ff_slice slices[POET_BATCH_SLICES];
+    void* args[POET_BATCH_SLICES];
     for (int k = 0; k < g; ++k) {
         long long start = (long long)k * chunk;
         long long len = src->len - start;
@@ -4665,10 +4742,10 @@ static double poet_preduce_ff(double (*f)(double, double), poet_lf* src) {
         }
         return acc;
     }
-    int g = POET_POOL_SIZE;
+    int g = POET_BATCH_SLICES;
     long long chunk = (src->len + g - 1) / g;
-    poet_preduce_ff_slice slices[POET_POOL_SIZE];
-    void* args[POET_POOL_SIZE];
+    poet_preduce_ff_slice slices[POET_BATCH_SLICES];
+    void* args[POET_BATCH_SLICES];
     int used = 0;
     for (int k = 0; k < g; ++k) {
         long long start = (long long)k * chunk;
@@ -4743,12 +4820,12 @@ static poet_ls poet_pmap_ss(void (*unused)(void*), poet_ls* src,
     out.cap = src->len > 0 ? src->len : 4;
     out.data = (const char**)poet_xmalloc((size_t)out.cap * sizeof(const char*));
     if (src->len > 0) {
-        int g = src->len >= POET_POOL_SIZE * 2 ? POET_POOL_SIZE
+        int g = src->len >= POET_BATCH_SLICES ? POET_BATCH_SLICES
                                                : (int)((src->len + 1) / 2);
         if (g < 1) g = 1;
         long long chunk = (src->len + g - 1) / g;
-        poet_pmap_ss_slice slices[POET_POOL_SIZE];
-        void* args[POET_POOL_SIZE];
+        poet_pmap_ss_slice slices[POET_BATCH_SLICES];
+        void* args[POET_BATCH_SLICES];
         for (int k = 0; k < g; ++k) {
             long long start = (long long)k * chunk;
             long long len = src->len - start;
@@ -5362,12 +5439,12 @@ class Codegen:
         L('    if (src->len == 0) {')
         L('        return out;')
         L('    }')
-        L('    int g = src->len >= POET_POOL_SIZE * 2 ? POET_POOL_SIZE')
+        L('    int g = src->len >= POET_BATCH_SLICES ? POET_BATCH_SLICES')
         L('                                       : (int)((src->len + 1) / 2);')
         L('    if (g < 1) g = 1;')
         L('    long long chunk = (src->len + g - 1) / g;')
-        L(f'    poet_pmap_{sfx}_slice slices[POET_POOL_SIZE];')
-        L('    void* args[POET_POOL_SIZE];')
+        L(f'    poet_pmap_{sfx}_slice slices[POET_BATCH_SLICES];')
+        L('    void* args[POET_BATCH_SLICES];')
         L('    for (int k = 0; k < g; ++k) {')
         L('        long long start = (long long)k * chunk;')
         L('        long long len = src->len - start;')
@@ -5420,10 +5497,10 @@ class Codegen:
         L('        }')
         L('        return acc;')
         L('    }')
-        L('    int g = POET_POOL_SIZE;')
+        L('    int g = POET_BATCH_SLICES;')
         L('    long long chunk = (src->len + g - 1) / g;')
-        L(f'    poet_preduce_{sfx}_slice slices[POET_POOL_SIZE];')
-        L('    void* args[POET_POOL_SIZE];')
+        L(f'    poet_preduce_{sfx}_slice slices[POET_BATCH_SLICES];')
+        L('    void* args[POET_BATCH_SLICES];')
         L('    int used = 0;')
         L('    for (int k = 0; k < g; ++k) {')
         L('        long long start = (long long)k * chunk;')

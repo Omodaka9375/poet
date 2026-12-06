@@ -331,7 +331,10 @@ possible, and the compiler enforces the rules statically.
 - A **persistent worker pool** (POET_POOL_SIZE workers, started lazily
   on the first kernel call) executes every kernel slice, so repeated
   pmap/preduce/pfilter calls never pay thread creation again. Kernels
-  below a size cutoff run inline (no pool round trip).
+  below a size cutoff run inline (no pool round trip). Large kernels are
+  cut into POET_BATCH_SLICES (4x the worker count) slices and posted to a
+  shared batch: each worker claims the next unclaimed slice when it
+  finishes, so uneven slice costs still load-balance.
 - The string scratch pool is **thread-local**: each task has its own
   pool, so building string temporaries inside a task needs no locking
   and cannot exhaust the parent's pool.
