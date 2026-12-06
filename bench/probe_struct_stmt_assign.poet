@@ -1,0 +1,21 @@
+// PROBE A: statement-position field assign on a struct list element
+point: struct { x, y };
+
+s: ();
+push(s, point { 1, 2 });
+s[0].x :: 42;
+log(s[0].x);
+
+t!: (point { 1, 2 });
+t[0].x :: 43;
+log(t[0].x);
+
+pure f: l >
+  l[0].x :: 44;
+  l[0].x;
+>;
+
+h: spawn f(s);
+r: join(h);
+log(r);
+log(s[0].x);

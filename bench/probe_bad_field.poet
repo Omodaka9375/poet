@@ -1,0 +1,6 @@
+// probe: wrong field on a push-refined list must still be rejected
+point: struct { x, y };
+t: ();
+push(t, point { 1, 2 });
+w: (t[0].z);
+log(w);

@@ -1,0 +1,11 @@
+// PROBE D: member read on a dynamic struct list - push vs literal init
+point: struct { x, y };
+
+s: (point { 1, 2 });
+v: (s[0].x);
+log(v);
+
+t: ();
+push(t, point { 3, 4 });
+w: (t[0].x);
+log(w);

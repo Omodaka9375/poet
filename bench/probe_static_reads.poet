@@ -1,0 +1,10 @@
+// PROBE C: static (non-dynamic) lists of non-Int element kinds
+f!: (1.5, 2.5);
+log(f[0]);
+
+s!: ("a", "b");
+log(s[1]);
+
+point: struct { x, y };
+p!: (point { 1, 2 });
+log(p[0].x);

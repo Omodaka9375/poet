@@ -1,0 +1,6 @@
+// PROBE E: minimal push + member read
+point: struct { x, y };
+t: ();
+push(t, point { 3, 4 });
+w: (t[0].x);
+log(w);

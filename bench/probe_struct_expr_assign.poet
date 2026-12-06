@@ -1,0 +1,13 @@
+// PROBE B: expression-position field assign on a struct list element
+point: struct { x, y };
+
+s: ();
+push(s, point { 1, 2 });
+v: (s[0].x :: 42);
+log(v);
+log(s[0].x);
+
+t!: (point { 1, 2 });
+w: (t[0].x :: 43);
+log(w);
+log(t[0].x);

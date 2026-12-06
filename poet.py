@@ -1343,6 +1343,7 @@ class Analyzer:
         self.top_reassigns = []
         self.current_fn = None
         self.loop_depth = 0
+        self._pending_member_inits = []
 
     # -- imports --
     def resolve_imports(self, program, visited, import_stack):
@@ -1454,6 +1455,8 @@ class Analyzer:
                 node._ty = self.type_check_expr(node.value, top_scope)
                 if isinstance(node.value, ListLit):
                     node._list_len = len(node.value.items)
+                if self._value_has_deferred_member(node.value):
+                    self._pending_member_inits.append(node)
                 top_scope.declare_var(name, node._ty, node)
             else:
                 node._ty = ANY
@@ -1479,6 +1482,9 @@ class Analyzer:
 
         # functions: collect call sites, infer param types, check bodies
         self._infer_and_check_functions(top_scope)
+        # member reads/writes on push-refined lists inside top-level
+        # initializers were deferred; the element types are final now
+        self._recheck_deferred_members(top_scope)
         self._check_spawn_isolation()
 
         # purity
@@ -2357,6 +2363,10 @@ class Analyzer:
             if op == '::':
                 if isinstance(node.left, Member):
                     ot = self.type_check_expr(node.left.obj, scope)
+                    if ot is not None and ot.kind != 'Struct' and \
+                            self._member_base_deferrable(node.left.obj):
+                        node.left._member_deferred = True
+                        return self.type_check_expr(node.right, scope)
                     if ot.kind != 'Struct':
                         raise PoetError(f'writing a field requires a struct (got {ot})',
                                         node.line, node.col, 'semantic')
@@ -2534,6 +2544,12 @@ class Analyzer:
             if ot is None or ot.kind != 'Struct':
                 if self._member_base_is_kernel(node.obj):
                     return ANY  # strict check happens in the retype pass
+                if self._member_base_deferrable(node.obj):
+                    # top-level initializers are checked before statements
+                    # run, so a push-refined list still looks Any here;
+                    # defer the field check until the types are final
+                    node._member_deferred = True
+                    return ANY
                 raise PoetError(f"field access requires a struct (got {ot})",
                                 node.line, node.col, 'semantic')
             decl = self.structs.get(ot.element)
@@ -3053,6 +3069,47 @@ class Analyzer:
             return isinstance(decl.value, Call) and \
                 getattr(decl.value, 'func', '') in BUILTINS_THREADS
         return False
+
+    def _member_base_deferrable(self, e):
+        """True for `name[i].field` where name is a top-level dynamic list
+        whose element is still Any: push/insert may refine it later, and
+        top-level initializers are type-checked before statements run."""
+        if not isinstance(e, Index) or not isinstance(e.base, Name):
+            return False
+        name = e.base.name
+        if name not in self.top_vars or name in self.consts:
+            return False
+        decl = self.top_vars[name]
+        if getattr(decl, 'static', False):
+            return False
+        bt = getattr(decl, '_ty', None)
+        return bt is not None and bt.kind == 'List' and \
+            (bt.element is None or bt.element.kind == 'Any')
+
+    def _value_has_deferred_member(self, n):
+        if isinstance(n, Node):
+            if getattr(n, '_member_deferred', False):
+                return True
+            for v in vars(n).values():
+                if isinstance(v, Node) and self._value_has_deferred_member(v):
+                    return True
+                if isinstance(v, list):
+                    for item in v:
+                        if isinstance(item, Node) and self._value_has_deferred_member(item):
+                            return True
+        return False
+
+    def _recheck_deferred_members(self, top_scope):
+        """Re-validate top-level initializers that touched a member of a
+        push-refinable list: the push has run by now, so the element type
+        is final and the field check is exact."""
+        for vd in self._pending_member_inits:
+            vt = self.type_check_expr(vd.value, top_scope)
+            if vt is not None and vt.kind != 'Any':
+                vd._ty = vt
+                info = top_scope.lookup_var(vd.name)
+                if info is not None:
+                    info.ty = vt
 
     def _check_dynamic_target(self, name, what, node, scope):
         """Mutators work only on local dynamic lists."""
@@ -3721,6 +3778,48 @@ static __int128* poet_at_ref(const __int128* a, long long i, long long n) {
     return (__int128*)&a[i];
 }
 
+static double poet_at_f(const double* a, long long i, long long n) {
+    if (i < 0 || i >= n) {
+        fprintf(stderr, "runtime error: index %lld out of bounds (length %lld)\n", i, n);
+        exit(1);
+    }
+    return a[i];
+}
+
+static double* poet_at_ref_f(const double* a, long long i, long long n) {
+    if (i < 0 || i >= n) {
+        fprintf(stderr, "runtime error: index %lld out of bounds (length %lld)\n", i, n);
+        exit(1);
+    }
+    return (double*)&a[i];
+}
+
+static const char* poet_at_s(const char* const* a, long long i, long long n) {
+    if (i < 0 || i >= n) {
+        fprintf(stderr, "runtime error: index %lld out of bounds (length %lld)\n", i, n);
+        exit(1);
+    }
+    return a[i];
+}
+
+static const char** poet_at_ref_s(const char* const* a, long long i, long long n) {
+    if (i < 0 || i >= n) {
+        fprintf(stderr, "runtime error: index %lld out of bounds (length %lld)\n", i, n);
+        exit(1);
+    }
+    return (const char**)&a[i];
+}
+
+/* bounds-checked index for struct-element lists, whose storage is a plain
+   C array of the struct type (no per-type poet_at variant exists) */
+static long long poet_checked_idx(long long i, long long n) {
+    if (i < 0 || i >= n) {
+        fprintf(stderr, "runtime error: index %lld out of bounds (length %lld)\n", i, n);
+        exit(1);
+    }
+    return i;
+}
+
 /* --- dynamic lists --- */
 static void poet_dyn_oob(long long i, long long n) {
     fprintf(stderr, "runtime error: index %lld out of bounds (length %lld)\n", i, n);
@@ -3763,6 +3862,10 @@ static __int128 poet_dyn_set_i(poet_li* l, long long i, __int128 v) {
     if (i < 0 || i >= l->len) poet_dyn_oob(i, l->len);
     l->data[i] = v;
     return v;
+}
+static __int128* poet_dyn_at_i(poet_li* l, long long i) {
+    if (i < 0 || i >= l->len) poet_dyn_oob(i, l->len);
+    return &l->data[i];
 }
 static __int128 poet_dyn_get_i(const poet_li* l, long long i) {
     if (i < 0 || i >= l->len) poet_dyn_oob(i, l->len);
@@ -3814,6 +3917,10 @@ static double poet_dyn_set_f(poet_lf* l, long long i, double v) {
     l->data[i] = v;
     return v;
 }
+static double* poet_dyn_at_f(poet_lf* l, long long i) {
+    if (i < 0 || i >= l->len) poet_dyn_oob(i, l->len);
+    return &l->data[i];
+}
 static double poet_dyn_get_f(const poet_lf* l, long long i) {
     if (i < 0 || i >= l->len) poet_dyn_oob(i, l->len);
     return l->data[i];
@@ -3863,6 +3970,10 @@ static const char* poet_dyn_set_s(poet_ls* l, long long i, const char* v) {
     if (i < 0 || i >= l->len) poet_dyn_oob(i, l->len);
     l->data[i] = v;
     return v;
+}
+static const char** poet_dyn_at_s(poet_ls* l, long long i) {
+    if (i < 0 || i >= l->len) poet_dyn_oob(i, l->len);
+    return &l->data[i];
 }
 static const char* poet_dyn_get_s(const poet_ls* l, long long i) {
     if (i < 0 || i >= l->len) poet_dyn_oob(i, l->len);
@@ -4982,22 +5093,60 @@ class Codegen:
     def _index_assign_expr(self, node):
         """Expression-position element assignment `l[i] :: v` needs an
         assignable lvalue; expr_c(Index) yields a value (poet_at/dyn_get)."""
-        left = node.left
         r = self.expr_c(node.right)
-        idx = self.expr_c(left.index)
-        if isinstance(left.base, Name):
-            bt = getattr(left.base, '_ty', None)
-            if bt is not None and bt.kind == 'List' and self._is_dynamic_list(left.base.name):
+        return f'({self._element_lvalue(node.left)} = {r})'
+
+    @staticmethod
+    def _elem_kind(bt):
+        """Element kind of a list type; 'Int' when unknown (legacy path)."""
+        if bt is not None and bt.kind == 'List' and bt.element is not None:
+            return bt.element.kind
+        return 'Int'
+
+    def _element_lvalue(self, node):
+        """Assignable C lvalue for a list element `base[index]`, any element
+        kind (Int/Float/String/Struct), any storage (dynamic/static/param)."""
+        idx = self.expr_c(node.index)
+        if isinstance(node.base, Name):
+            name = node.base.name
+            bt = getattr(node.base, '_ty', None)
+            if bt is None or bt.kind != 'List':
+                decl = self.a.top_vars.get(name)
+                if decl is not None:
+                    bt = getattr(decl, '_ty', None)
+            if bt is not None and bt.kind == 'List' and self._is_dynamic_list(name):
                 sfx = self._list_suffix(bt)
-                return f'poet_dyn_set_{sfx}(&{c_name(left.base.name)}, {idx}, {r})'
-            length = self._indexable_len(left.base)
+                return f'(*poet_dyn_at_{sfx}(&{c_name(name)}, {idx}))'
+            ek = self._elem_kind(bt)
+            length = self._indexable_len(node.base)
+            is_param = self.current_function is not None and \
+                any(p.name == name for p in self.current_function.params)
+            if ek == 'Struct':
+                # struct storage is a plain C array/pointer of the struct type
+                if length is not None:
+                    return f'({c_name(name)})[poet_checked_idx({idx}, {length}LL)]'
+                if is_param:
+                    return f'({c_name(name)})[poet_checked_idx({idx}, {c_name(name)}_len)]'
+                return f'({c_name(name)})[{idx}]'
+            if ek == 'Float':
+                at = 'poet_at_ref_f'
+            elif ek == 'String':
+                at = 'poet_at_ref_s'
+            else:
+                at = 'poet_at_ref'
             if length is not None:
-                return f'(*poet_at_ref({c_name(left.base.name)}, {idx}, {length}LL) = {r})'
-            if self.current_function is not None and \
-                    any(p.name == left.base.name for p in self.current_function.params):
-                return (f'(*poet_at_ref({c_name(left.base.name)}, {idx}, '
-                        f'{c_name(left.base.name)}_len) = {r})')
-        return f'({self.expr_c(left)} = {r})'
+                return f'(*{at}({c_name(name)}, {idx}, {length}LL))'
+            if is_param:
+                return f'(*{at}({c_name(name)}, {idx}, {c_name(name)}_len))'
+            return f'({c_name(name)})[{idx}]'
+        return f'({self.expr_c(node.base)})[{idx}]'
+
+    def _member_lvalue(self, node):
+        """Assignable C lvalue for `obj.field`; obj may be an Index (a list
+        element), which must not be read as an rvalue (poet_at/dyn_get)."""
+        if isinstance(node.obj, Index):
+            return f'({self._element_lvalue(node.obj)}).{c_name(node.field)}'
+        return f'({self.expr_c(node.obj)}).{c_name(node.field)}'
 
     def _indexable_len(self, base):
         if isinstance(base, ListLit):
@@ -5413,6 +5562,10 @@ class Codegen:
         L('    if (i < 0 || i >= l->len) poet_dyn_oob(i, l->len);')
         L('    return l->data[i];')
         L('}')
+        L(f'static {et}* poet_dyn_at_{sfx}({hs}* l, long long i) {{')
+        L('    if (i < 0 || i >= l->len) poet_dyn_oob(i, l->len);')
+        L('    return &l->data[i];')
+        L('}')
         L(f'static {hs} poet_copy_{sfx}(const {hs}* src) {{')
         L(f'    {hs} d;')
         L('    d.len = src->len;')
@@ -5784,22 +5937,13 @@ class Codegen:
         if isinstance(node, ExprStmt):
             expr = node.expr
             if isinstance(expr, Binary) and expr.op == '::' and isinstance(expr.left, Member):
-                obj_c = self.expr_c(expr.left.obj)
-                self.line(f'({obj_c}).{c_name(expr.left.field)} = {self.expr_c(expr.right)};')
+                self.line(f'{self._member_lvalue(expr.left)} = {self.expr_c(expr.right)};')
                 return
             if isinstance(expr, Binary) and expr.op == '::' and isinstance(expr.left, Index):
-                base = expr.left.base
-                idx = self.expr_c(expr.left.index)
-                if isinstance(base, Name):
-                    bt = getattr(base, '_ty', None)
-                    if bt is not None and bt.kind == 'List' and self._is_dynamic_list(base.name):
-                        sfx = self._list_suffix(bt)
-                        self.line(f'poet_dyn_set_{sfx}(&{c_name(base.name)}, {idx}, {self.expr_c(expr.right)});')
-                    else:
-                        self.line(f'{c_name(base.name)}[{idx}] = {self.expr_c(expr.right)};')
-                else:
+                if not isinstance(expr.left.base, Name):
                     raise PoetError('element assignment target must be a list variable',
                                     node.line, node.col, 'semantic')
+                self.line(f'{self._element_lvalue(expr.left)} = {self.expr_c(expr.right)};')
                 return
             if isinstance(expr, Binary) and expr.op == '::' and isinstance(expr.left, Name):
                 self.emit_assign_stmt(expr.left.name, expr.right)
@@ -6027,11 +6171,26 @@ class Codegen:
                 if bt is not None and bt.kind == 'List' and self._is_dynamic_list(node.base.name):
                     sfx = self._list_suffix(bt)
                     return f'poet_dyn_get_{sfx}(&{base}, {idx})'
+            else:
+                bt = None
+            ek = self._elem_kind(bt)
             length = self._indexable_len(node.base)
             if length is not None:
+                if ek == 'Float':
+                    return f'poet_at_f({base}, {idx}, {length}LL)'
+                if ek == 'String':
+                    return f'poet_at_s({base}, {idx}, {length}LL)'
+                if ek == 'Struct':
+                    return f'({base})[poet_checked_idx({idx}, {length}LL)]'
                 return f'poet_at({base}, {idx}, {length}LL)'
             if isinstance(node.base, Name) and self.current_function is not None and \
                     any(p.name == node.base.name for p in self.current_function.params):
+                if ek == 'Float':
+                    return f'poet_at_f({base}, {idx}, {base}_len)'
+                if ek == 'String':
+                    return f'poet_at_s({base}, {idx}, {base}_len)'
+                if ek == 'Struct':
+                    return f'({base})[poet_checked_idx({idx}, {c_name(node.base.name)}_len)]'
                 return f'poet_at({base}, {idx}, {base}_len)'
             return f'({base})[{idx}]'
         if isinstance(node, Unary):
@@ -6052,6 +6211,8 @@ class Codegen:
             if op == '::':
                 if isinstance(node.left, Index):
                     return self._index_assign_expr(node)
+                if isinstance(node.left, Member):
+                    return f'({self._member_lvalue(node.left)} = {r})'
                 return f'({l} = {r})'
             if op in ('==', '!=', '<', '<=', '>', '>='):
                 lt = getattr(node.left, '_ty', None)
