@@ -1,0 +1,45 @@
+// wasm_demo.poet - exercises every lane under --no-threads:
+// math builtins, parallel kernels over lists/strings, spawn, struct results
+pure square: x >
+  x * x;
+>;
+
+pure add: a, b >
+  a + b;
+>;
+
+pure root: x >
+  sqrt(x);
+>;
+
+pure big: x >
+  if (x > 30, true : false);
+>;
+
+pure id_: s >
+  s;
+>;
+
+task42: xs >
+  p: pmap(square, xs);
+  p[0] + p[6] + len(xs);
+>;
+
+point: struct { x, y };
+
+p0: point { 2, 6 };
+log(p0.y);
+
+nums: (1, 2, 3, 4, 5, 40, 60);
+squares: pmap(square, nums);
+log(preduce(add, squares));
+log(pmap(root, (4.0, 9.0, 16.0))[2]);
+log(pfilter(big, nums)[0]);
+log(pmap(id_, ("a", "bb", "ccc"))[2]);
+log(pow(2.0, 8.0));
+log(abs(-7));
+log(max(3, 9));
+log(min(2.5, 1.5));
+
+h: spawn task42(nums);
+log(join(h));

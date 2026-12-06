@@ -6645,6 +6645,23 @@ class Codegen:
         if isinstance(node, Index):
             base = self.expr_c(node.base)
             idx = self.expr_c(node.index)
+            if isinstance(node.base, Call) and \
+                    getattr(node.base, 'func', '') in ('pmap', 'pfilter', 'spawn', 'join'):
+                kbt = getattr(node.base, '_ty', None)
+                if kbt is not None and kbt.kind == 'List':
+                    # the kernel returns a header struct by value: stage it
+                    # in a temp, then bounds-check into its data pointer
+                    self.temp_n += 1
+                    ktmp = f'poet_ktmp_{self.temp_n}'
+                    self.out.insert(
+                        len(self.out),
+                        f'    {self._list_c_type(kbt)} {ktmp} = {base};')
+                    ek = self._elem_kind(kbt)
+                    if ek == 'Float':
+                        return f'poet_at_f({ktmp}.data, {idx}, ({ktmp}).len)'
+                    if ek == 'String':
+                        return f'poet_at_s({ktmp}.data, {idx}, ({ktmp}).len)'
+                    return f'poet_at({ktmp}.data, {idx}, ({ktmp}).len)'
             if isinstance(node.base, Name):
                 bt = getattr(node.base, '_ty', None)
                 if bt is None or bt.kind != 'List':
@@ -6828,6 +6845,8 @@ class Codegen:
                         f'{{ {c_name(a1.name)}_len, {c_name(a1.name)}_len, '
                         f'({elem_c}*){c_name(a1.name)} }};')
                     list_c = tmp
+                elif isinstance(a1, ListLit):
+                    list_c = self._listlit_temp(a1, lt)
                 else:
                     list_c = args[1]
                 return self._emit_pmap(fname, sfx, rsfx, list_c)
@@ -6837,14 +6856,20 @@ class Codegen:
                 fname = node.args[0].name \
                     if isinstance(node.args[0], Name) else ''
                 self._preduce_fns.add(fname)
-                return self._emit_preduce(fname, sfx, args[1])
+                a1 = node.args[1]
+                list_c = self._listlit_temp(a1, lt) if isinstance(a1, ListLit) \
+                    else args[1]
+                return self._emit_preduce(fname, sfx, list_c)
             if node.func == 'pfilter':
                 lt = getattr(node.args[1], '_ty', None)
                 sfx = self._list_suffix(lt)
                 fname = node.args[0].name \
                     if isinstance(node.args[0], Name) else ''
                 self._pfilter_fns.add(fname)
-                return self._emit_pfilter(fname, sfx, args[1])
+                a1 = node.args[1]
+                list_c = self._listlit_temp(a1, lt) if isinstance(a1, ListLit) \
+                    else args[1]
+                return self._emit_pfilter(fname, sfx, list_c)
             if node.func == 'range':
                 raise PoetError('range() is only valid as a for-in iterable',
                                 node.line, node.col, 'semantic')
@@ -7059,10 +7084,18 @@ class Codegen:
         self.temp_n += 1
         tmp = f'__lit{self.temp_n}'
         elems = ', '.join(self.expr_c(it) for it in lit.items)
+        n = self.temp_n
         self.out.insert(len(self.out) - 0, f'    poet_l{suffix} {tmp} = '
                         f'{{ {len(lit.items)}LL, {len(lit.items)}LL, (void*)0 }};')
-        self.out.append(f'    static const __int128 __litdata{self.temp_n}[] = {{ {elems} }};')
-        self.out.append(f'    {tmp}.data = (__int128*)__litdata{self.temp_n};')
+        if suffix == 'f':
+            self.out.append(f'    static const double __litdata{n}[] = {{ {elems} }};')
+            self.out.append(f'    {tmp}.data = (double*)__litdata{n};')
+        elif suffix == 's':
+            self.out.append(f'    static const char* const __litdata{n}[] = {{ {elems} }};')
+            self.out.append(f'    {tmp}.data = (const char**)__litdata{n};')
+        else:
+            self.out.append(f'    static const __int128 __litdata{n}[] = {{ {elems} }};')
+            self.out.append(f'    {tmp}.data = (__int128*)__litdata{n};')
         return tmp
 
 

@@ -300,6 +300,23 @@ python poet.py compile mathlib.poet --abi
 clang app.c mathlib.o -o app
 ```
 
+### WebAssembly
+
+`--no-threads` output compiles with emscripten and runs in node or the
+browser; the wasm result is byte-identical to the native build, and the
+`--abi` header works on the wasm side too (the host provides `extern`
+symbols the same way).
+
+```text
+python poet.py compile app.poet --no-threads --keep-c -o app.exe
+emcc app.c -DPOET_NO_THREADS -o app.js -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1
+node app.js
+```
+
+`tests/wasm_test.py` asserts native-vs-wasm output identity and the ABI
+calls in wasm (skipped when `build/emsdk` is not installed). `Int` maps
+to wasm's native `i128`; no 64-bit fallback is needed.
+
 ### Constants
 
 ```text
