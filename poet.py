@@ -3713,6 +3713,14 @@ static __int128 poet_at(const __int128* a, long long i, long long n) {
     return a[i];
 }
 
+static __int128* poet_at_ref(const __int128* a, long long i, long long n) {
+    if (i < 0 || i >= n) {
+        fprintf(stderr, "runtime error: index %lld out of bounds (length %lld)\n", i, n);
+        exit(1);
+    }
+    return (__int128*)&a[i];
+}
+
 /* --- dynamic lists --- */
 static void poet_dyn_oob(long long i, long long n) {
     fprintf(stderr, "runtime error: index %lld out of bounds (length %lld)\n", i, n);
@@ -3751,9 +3759,10 @@ static __int128 poet_remove_i(poet_li* l, long long i) {
     l->len--;
     return v;
 }
-static void poet_dyn_set_i(poet_li* l, long long i, __int128 v) {
+static __int128 poet_dyn_set_i(poet_li* l, long long i, __int128 v) {
     if (i < 0 || i >= l->len) poet_dyn_oob(i, l->len);
     l->data[i] = v;
+    return v;
 }
 static __int128 poet_dyn_get_i(const poet_li* l, long long i) {
     if (i < 0 || i >= l->len) poet_dyn_oob(i, l->len);
@@ -3800,9 +3809,10 @@ static double poet_remove_f(poet_lf* l, long long i) {
     l->len--;
     return v;
 }
-static void poet_dyn_set_f(poet_lf* l, long long i, double v) {
+static double poet_dyn_set_f(poet_lf* l, long long i, double v) {
     if (i < 0 || i >= l->len) poet_dyn_oob(i, l->len);
     l->data[i] = v;
+    return v;
 }
 static double poet_dyn_get_f(const poet_lf* l, long long i) {
     if (i < 0 || i >= l->len) poet_dyn_oob(i, l->len);
@@ -3849,9 +3859,10 @@ static const char* poet_remove_s(poet_ls* l, long long i) {
     l->len--;
     return v;
 }
-static void poet_dyn_set_s(poet_ls* l, long long i, const char* v) {
+static const char* poet_dyn_set_s(poet_ls* l, long long i, const char* v) {
     if (i < 0 || i >= l->len) poet_dyn_oob(i, l->len);
     l->data[i] = v;
+    return v;
 }
 static const char* poet_dyn_get_s(const poet_ls* l, long long i) {
     if (i < 0 || i >= l->len) poet_dyn_oob(i, l->len);
@@ -4891,6 +4902,26 @@ class Codegen:
     def _list_suffix(self, ty):
         return self._elem_suffix(ty.element)
 
+    def _index_assign_expr(self, node):
+        """Expression-position element assignment `l[i] :: v` needs an
+        assignable lvalue; expr_c(Index) yields a value (poet_at/dyn_get)."""
+        left = node.left
+        r = self.expr_c(node.right)
+        idx = self.expr_c(left.index)
+        if isinstance(left.base, Name):
+            bt = getattr(left.base, '_ty', None)
+            if bt is not None and bt.kind == 'List' and self._is_dynamic_list(left.base.name):
+                sfx = self._list_suffix(bt)
+                return f'poet_dyn_set_{sfx}(&{c_name(left.base.name)}, {idx}, {r})'
+            length = self._indexable_len(left.base)
+            if length is not None:
+                return f'(*poet_at_ref({c_name(left.base.name)}, {idx}, {length}LL) = {r})'
+            if self.current_function is not None and \
+                    any(p.name == left.base.name for p in self.current_function.params):
+                return (f'(*poet_at_ref({c_name(left.base.name)}, {idx}, '
+                        f'{c_name(left.base.name)}_len) = {r})')
+        return f'({self.expr_c(left)} = {r})'
+
     def _indexable_len(self, base):
         if isinstance(base, ListLit):
             return len(base.items)
@@ -5296,9 +5327,10 @@ class Codegen:
         L('    l->len--;')
         L('    return v;')
         L('}')
-        L(f'static void poet_dyn_set_{sfx}({hs}* l, long long i, {et} v) {{')
+        L(f'static {et} poet_dyn_set_{sfx}({hs}* l, long long i, {et} v) {{')
         L('    if (i < 0 || i >= l->len) poet_dyn_oob(i, l->len);')
         L('    l->data[i] = v;')
+        L('    return v;')
         L('}')
         L(f'static {et} poet_dyn_get_{sfx}(const {hs}* l, long long i) {{')
         L('    if (i < 0 || i >= l->len) poet_dyn_oob(i, l->len);')
@@ -5941,6 +5973,8 @@ class Codegen:
                     return f'poet_str_concat({l}, {r})'
                 return f'({l} + {r})'
             if op == '::':
+                if isinstance(node.left, Index):
+                    return self._index_assign_expr(node)
                 return f'({l} = {r})'
             if op in ('==', '!=', '<', '<=', '>', '>='):
                 lt = getattr(node.left, '_ty', None)

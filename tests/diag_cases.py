@@ -137,6 +137,9 @@ CASES = [
 
     # ---- purity ----------------------------------------------------------
     ('P0900', 'pure bad: x >\n  log(x);\n>;\nbad(1);\n', {}),
+    # kernel touches a global through an index: read and write variants
+    ('P0900', 'shared: (1, 2, 3);\npure bad: x >\n  shared[0] + x;\n>;\npmap(bad, (1, 2));\n', {}),
+    ('P0900', 'shared: (1, 2, 3);\npure bad: x >\n  shared[0] :: shared[0] + 1;\n  x;\n>;\npmap(bad, (1, 2));\n', {}),
 
     # ---- builtins, arity --------------------------------------------------
     ('P1000', 'log(1, 2);\n', {}),

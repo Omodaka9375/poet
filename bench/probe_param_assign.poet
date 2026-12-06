@@ -1,0 +1,11 @@
+// probe: statement-level index-assign on a list param
+pure m: l >
+  l[0] :: 42;
+  l[0];
+>;
+
+nums: (1, 2, 3);
+h: spawn m(nums);
+r: join(h);
+log(r);
+log(nums[0]);

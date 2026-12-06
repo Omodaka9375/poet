@@ -1,0 +1,16 @@
+// probe: expression-position element assignment on all list kinds
+d: ();
+push(d, 1);
+x: (d[0] :: 5);
+log(x);
+log(d[0]);
+
+s: (1, 2, 3);
+y: (s[1] :: 7);
+log(y);
+log(s[1]);
+
+g!: (1, 2);
+z: (g[0] :: 9);
+log(z);
+log(g[0]);
