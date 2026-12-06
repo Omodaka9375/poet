@@ -224,8 +224,6 @@ class PoemTranslator:
                         self._last_assign = None
         self.out.extend(body)
         self.out.extend(self.pending_logs)
-        self.out.append('noNo: >')
-        self.out.append('  >;')
         return '\n'.join(self.out) + '\n'
 
 

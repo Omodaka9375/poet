@@ -69,8 +69,8 @@ parallelism proven at compile time
 
    `var: value;`
 ```
-x;                   - This is allowed in noNo, we have structural types
-x:10;                - noNo has meta type that is versatile
+x;                   - bare repeat of a declared variable
+x:10;                - reassignment widens the variable type
 y:"Hello World";
 ```
 Collection type:
@@ -140,7 +140,7 @@ log(factorial(x));
 ```
  if: "no reserved keywords";
 ```
-- "Hello World" example in __noNo__:
+- "Hello World" example:
 ```
 f:>
  a:"Hello World";
@@ -178,16 +178,6 @@ for: c in range(0, 100) >
     log(fib(c));
     >;
 }
-```
-
-### Program entry point
-
-This is where out program starts
-
-```
-noNo:>                - This is ours 'main()' function execution
-.....
->;
 ```
 
 ### And coding style tests

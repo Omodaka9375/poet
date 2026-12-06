@@ -5185,9 +5185,6 @@ class Codegen:
                 continue
             self.emit_statement(node)
 
-        if any(isinstance(n, FuncDecl) and n.name == 'noNo' for n in program):
-            self.line('noNo();')
-
         self.line('return 0;')
         self.indent = 0
         self.line('}')
