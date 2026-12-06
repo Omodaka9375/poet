@@ -1,8 +1,9 @@
 # Poet
 
-A small compiled programming language for gaming routines. Poet programs
-compile to C, then to a native executable. No garbage collector, no
-dependencies beyond a C compiler and Python 3.
+A small, thread-safe compiled programming language. Poet programs
+compile to portable C, then to a native executable. No garbage
+collector, no data races (parallelism is proven safe at compile time),
+no dependencies beyond a C compiler and Python 3.
 
 ```text
 fib: n >

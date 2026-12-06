@@ -7,8 +7,11 @@ it is listed under "Deviations".
 
 ## What Poet is
 
-A small domain-specific *compiled* language for gaming routines. Program is
-compiled to C and built natively. No GC. Deterministic memory ownership.
+A small, general-purpose *compiled* language. Program is compiled to C
+and built natively. No GC. Deterministic memory ownership. Race-free
+parallelism: pure `pmap`/`preduce`/`pfilter` kernels and isolated
+`spawn`/`join` tasks, all checked at compile time and emitted as
+portable C (Win32 threads or pthreads).
 
 ## Compilation pipeline
 
@@ -255,9 +258,10 @@ element kind: `poet_li` Int, `poet_lf` Float, `poet_ls` String).
   `push(copy, ...)` does not affect the source).
 - Assignment `nums[i] :: v` is bounds-checked.
 
-Ownership stays deterministic: buffers are malloc'd and never freed (the
-program is a short-lived gaming routine; exit frees everything), no GC,
-no destructors. Header structs are stack values; only `data` is heap.
+Ownership stays deterministic: buffers are malloc'd and never freed
+(exit frees everything; a long-lived host process would wrap Poet code
+in an arena later), no GC, no destructors. Header structs are stack
+values; only `data` is heap.
 
 Restrictions (all compile-time errors):
 - `push`/`insert` into a `const` list, a static (`x!:`) list (fixed-size
@@ -485,9 +489,10 @@ before a bad binary is produced:
 
 ## Roadmap decisions (accept / reject)
 
-The mission (top of this file) is a *small, compiled, no-GC DSL for gaming
-routines* whose output is portable C. A generalization is admitted only if it
-keeps that true. The three live roadmap candidates, decided:
+The mission (top of this file) is a *small, compiled, no-GC language*
+whose output is portable C, with race-free parallelism. A
+generalization is admitted only if it keeps that true. The
+three live roadmap candidates, decided:
 
 **ACCEPT - string interpolation, LANDED.** `"...{expr}..."` desugars to a
 right-leaning `str(expr) + "..."` concat tree: the lexer emits an `ISTRING`
@@ -604,7 +609,7 @@ programs) and `make bench`.
 - **`d x:();` variable-as-type**: not implemented (ambiguous, unused in
   the functional examples).
 - **Class declaration sketch in Poet.md**: not implemented; free
-  functions cover the gaming-routine examples.
+  functions cover the struct-based examples.
 - **`d:(a, b, ..n);` sketch**: lists are dynamic now; `()` is the empty
   list, `(a, b, c)` an initialized one. No spread syntax.
 - **Top-level re-assignment `x: v;` twice**: legal (second is an

@@ -1,7 +1,8 @@
 # __Poet__
  ### Turing complete programming language for, well poets...
 
-Domain specific language applied to gaming routines
+A small compiled language: portable C output, no GC, race-free
+parallelism proven at compile time
 
 ## Features
 
