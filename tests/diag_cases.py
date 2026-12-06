@@ -92,8 +92,12 @@ CASES = [
 
     # ---- structs ---------------------------------------------------------
     ('P0600', 'x: 1;\nlog(x.y);\n', {}),
+    # deferred member check: push-refined list, top-level initializer
+    ('P0600', 't: ();\npush(t, 5);\nw: (t[0].x);\nlog(w);\n', {}),
     ('P0601', 'p: struct { x, y };\nq: point { 1, 2 };\n', {}),
     ('P0602', 'p: struct { x };\nq: p { 1 };\nq.z :: 5;\n', {}),
+    # deferred member check: wrong field on a push-refined struct list
+    ('P0602', 'point: struct { x, y };\nt: ();\npush(t, point { 1, 2 });\nw: (t[0].z);\nlog(w);\n', {}),
     ('P0603', 'p: struct { x, y };\nq: p { 1 };\n', {}),
     ('P0604', 'b: struct { xs };\nv: b { (1, 2) };\n', {}),
 
