@@ -1,0 +1,44 @@
+// classroom stats: a struct list mapped to scalars, folded to a sum
+// (mixed preduce), and a struct list built from a scalar list
+student: struct { name, score };
+
+roster: (student { "ana", 91 }, student { "bo", 78 },
+         student { "cy", 85 }, student { "dee", 66 });
+
+pure scoreOf: s >
+  s.score;
+>;
+
+scores: pmap(scoreOf, roster);
+log(scores[0]);
+log(scores[3]);
+
+pure add: a, b >
+  a + b;
+>;
+
+total: preduce(add, scores);
+log(total);
+
+// a scalar list mapped INTO structs (the reverse direction)
+pure curve: s >
+  t: student { s.name, min(100, s.score + 5) };
+  t;
+>;
+
+curved: pmap(curve, roster);
+log(curved[1].name);
+log(curved[1].score);
+
+// string kernels: field to label, folded to one line
+pure label: s >
+  s.name + ": " + str(s.score);
+>;
+
+pure joinWith: a, b >
+  a + ", " + b;
+>;
+
+lines: pmap(label, roster);
+report: preduce(joinWith, lines);
+log(report);

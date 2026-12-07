@@ -26,6 +26,8 @@ $ python poet.py run examples/fib100.poet
 
 > **Read the story:** [Creating Poet: a language that compiles parallel code to plain C](https://omodaka9375.github.io/portfolio/#/blog/creating-poet-language-that-compiles-to-plain-c) - how the language was built, the arena race that only failed 2 runs in 150, and the libc trap that no local definition can fix.
 
+**Full documentation:** [the docs site](https://omodaka9375.github.io/poet/) - language tour, parallel kernels, embedding, and an examples gallery.
+
 ## Quick start
 
 Requirements: Python 3.8+ and a C compiler (clang by default; see

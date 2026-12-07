@@ -1,0 +1,9 @@
+// shapes: a small module used by ns.poet to demonstrate namespaced
+// imports. Only `pub` names are visible to importers.
+pub square: x >
+  x * x;
+>;
+
+cube: x >
+  x * x * x;
+>;

@@ -2234,6 +2234,12 @@ class Analyzer:
             if ot is not None and ot.kind == 'Struct':
                 node._ty = self.struct_field_ty(
                     self.structs.get(ot.element), node.field, node.obj)
+            elif ot is not None and ot.kind not in ('Any', 'Handle'):
+                # the base was a deferred kernel result at check time and
+                # its element type only became final now
+                raise PoetError(
+                    f'field access requires a struct (got {ot})',
+                    node.line, node.col, 'semantic')
             return
 
     def _check_function_body(self, fn, scope):
@@ -3588,6 +3594,24 @@ class Analyzer:
 
     def _check_purity_function(self, fn):
         errors = []
+        # a param or a body-local declaration shadows a top-level variable:
+        # a Name bound to it is a local read, not an external one
+        shadowed = {p.name for p in fn.params}
+
+        def collect_locals(node):
+            if isinstance(node, VarDecl):
+                shadowed.add(node.name)
+            elif isinstance(node, Node):
+                for value in vars(node).values():
+                    if isinstance(value, Node):
+                        collect_locals(value)
+                    elif isinstance(value, (list, tuple)):
+                        for item in value:
+                            if isinstance(item, Node):
+                                collect_locals(item)
+
+        for st in fn.node.body:
+            collect_locals(st)
 
         def walk(node):
             if isinstance(node, Call):
@@ -3604,7 +3628,7 @@ class Analyzer:
                     walk(a)
                 return
             if isinstance(node, Name):
-                if node.name in self.top_vars:
+                if node.name in self.top_vars and node.name not in shadowed:
                     errors.append(f"it reads the non-constant variable '{node.name}'")
                 return
             if isinstance(node, Binary):
@@ -5595,11 +5619,20 @@ class Codegen:
         return None
 
     def _struct_field_ctype(self, sname, field):
-        """C type of a struct field: positional inference from initializers."""
+        """C type of a struct field: canonical refinement from checked
+        struct literals (set during analysis), else positional inference
+        from the first initializer."""
         decl = self.a.structs[sname]
         idx = decl.fields.index(field)
-        for node in self.a.program:
-            pass
+        fts = getattr(decl, '_field_types', None)
+        if fts is not None and idx in fts:
+            vt = fts[idx]
+            if vt.kind == 'List':
+                raise PoetError(f'struct field {field!r} of {sname} cannot be a list',
+                                None, None, None, 'semantic')
+            if vt.kind == 'Struct':
+                return f'poet_s_{vt.element}'
+            return self.ty_c(vt)
         # find the first StructInit for this struct
         init = self._first_struct_init(sname)
         if init is not None and idx < len(init.values):

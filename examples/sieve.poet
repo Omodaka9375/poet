@@ -1,0 +1,28 @@
+// primes up to 100: pfilter runs a pure predicate over the list in parallel
+pure isprime: n >
+  is: true;
+  if (n < 2) >
+    is: false;
+  > else >
+    d: 2;
+    while (d * d <= n) >
+      if (n % d == 0) >
+        is: false;
+      >;
+      d :: d + 1;
+    >;
+  >;
+  is;
+>;
+
+nums: ();
+n: 2;
+while (n <= 100) >
+  push(nums, n);
+  n :: n + 1;
+>;
+
+primes: pfilter(isprime, nums);
+log(len(primes));
+log(primes[0]);
+log(primes[24]);

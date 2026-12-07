@@ -67,6 +67,12 @@ GOLDEN = [
     # mixed preduce: struct list -> scalar/string accumulators (zero
     # seed, run on the calling thread); struct accs annotate their param
     ('stred.poet', '9\n-3\n12\n.1.3.5\n', ''),
+    # docs examples: parallel prime filter, classroom stats over every
+    # kernel direction, namespaced imports
+    ('sieve.poet', '25\n2\n97\n', ''),
+    ('gradeavg.poet',
+     '91\n66\n320\nbo\n83\nana: 91, bo: 78, cy: 85, dee: 66\n', ''),
+    ('ns.poet', '49\n', ''),
     # spawn/join: a task with a deep-copied list argument runs on its own
     # thread; join returns the task's result
     ('threads2.poet', '55\n', ''),

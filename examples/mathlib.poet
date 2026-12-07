@@ -1,0 +1,14 @@
+// A Poet module that compiles to a C header + object:
+//   python poet.py compile examples/mathlib.poet --abi
+// A C host then includes mathlib.h and links mathlib.o.
+pub square: x: Int >
+  x * x;
+>;
+
+pub scale: x: Float, k: Float >
+  x * k;
+>;
+
+pub shout: s: String >
+  s + "!";
+>;
