@@ -1,0 +1,30 @@
+point: struct { x, y };
+
+// struct list folded to a scalar sum: accumulator Int, element st_point
+pure sumx: a, p >
+  a + p.x;
+>;
+
+pts: (point { 1, 2 }, point { 3, 4 }, point { 5, 6 });
+log(preduce(sumx, pts));
+
+// scalar list folded to a struct (running bounds)
+box: struct { lo, hi };
+
+pure bounds: a: box, x >
+  b: box { min(a.lo, x), max(a.hi, x) };
+  b;
+>;
+
+nums: (5, -3, 12, 0, 7);
+bx: preduce(bounds, nums);
+log(bx.lo);
+log(bx.hi);
+
+// struct -> string (concatenated labels)
+pure tags: a, p >
+  a + "." + str(p.x);
+>;
+
+s: preduce(tags, pts);
+log(s);

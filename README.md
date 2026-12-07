@@ -257,8 +257,11 @@ heavy kernel: the heavy kernel reaches 4.7x over the sequential loop.
 
 Kernel element and result types may differ: an `Int` list can map to
 `Float` results, a struct list to a scalar field, and a scalar list to
-struct results. Struct field types are inferred from the literals that
-initialize them, and string results are arena-copied for you.
+struct results. `preduce` folds the other way: a struct list into a
+scalar sum (or an annotated struct accumulator), seeded with the
+accumulator type's zero and run on the calling thread. Struct field
+types are inferred from the literals that initialize them, and string
+results are arena-copied for you.
 
 ```text
 point: struct { x, y };
@@ -356,13 +359,33 @@ reached through the namespace.
 
 ### The poem front-end
 
-`defs` defines a keyword-poetry syntax. `poem.py` translates it to Poet:
+`poem.py` translates a keyword-poetry syntax into Poet. Words in
+`[brackets]` are the program: each maps to a definition in
+`poem_std.poet` (the standard library, emitted alongside with
+`--emit-std`). The rest is comment - the poem itself.
 
 ```text
-$ python poem.py examples/poem.poem --emit-std > poem_out.poet
-$ python poet.py --classpath . run poem_out.poet
-You are number 61
+[Who] [are] You?
+
+Roses [are] red,
+Sky [is] blue.
 ```
+
+```text
+python poem.py examples/poem.poem --emit-std > poem_out.poet
+python poet.py --classpath . run poem_out.poet
+3
+1
+I think of 3 all
+what do I do: 0
+You are 0
+```
+
+`poem_std.poet` holds the definitions the brackets expand to - plain
+Poet functions and data, inspectable and editable. The front-end is a
+demonstration that Poet's module system is enough to host another
+surface syntax in userland: the translator is 200 lines, emits Poet,
+and needs no compiler changes.
 
 ## What makes it different
 

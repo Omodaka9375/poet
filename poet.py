@@ -1398,6 +1398,7 @@ class Analyzer:
         self._pending_member_inits = []
         self._pending_kernels = []
         self._deferred_kernel_fns = set()
+        self._preduce_kernel_fns = set()
 
     # -- imports --
     def resolve_imports(self, program, visited, import_stack):
@@ -1492,11 +1493,15 @@ class Analyzer:
                                 param_types=[ANY] * len(node.params))
                 info.annotated = [getattr(p, 'ty_name', None) is not None
                                   for p in node.params]
+                struct_names = {n.name for n in program
+                                if isinstance(n, StructDecl)}
                 for i, p in enumerate(node.params):
                     tname = getattr(p, 'ty_name', None)
                     if tname is None:
                         continue
                     at = SCALAR_TYPES.get(tname)
+                    if at is None and tname in struct_names:
+                        at = Ty('Struct', tname)
                     if at is None:
                         raise PoetError(
                             f"unknown parameter type '{tname}' for '{node.name}' "
@@ -2031,7 +2036,25 @@ class Analyzer:
             body_scope = Scope(top_scope)
             for i, p in enumerate(fn.params):
                 body_scope.declare_var(p.name, fn.param_types[i], p, const=p.const)
-            self._check_function_body(fn, body_scope)
+            try:
+                self._check_function_body(fn, body_scope)
+            except PoetError as first:
+                if len(fn.params) != 2 or fn.name not in self._preduce_kernel_fns \
+                        or getattr(fn.params[0], 'ty_name', None) is not None \
+                        or fn.param_types[0].kind != fn.param_types[1].kind:
+                    raise
+                # a mixed reducer: the accumulator param cannot take the
+                # element type - retry with it unpinned; its type is the
+                # kernel's return or an explicit annotation
+                fn.param_types[0] = ANY
+                retry_scope = Scope(top_scope)
+                for i, p in enumerate(fn.params):
+                    retry_scope.declare_var(p.name, fn.param_types[i], p,
+                                            const=p.const)
+                try:
+                    self._check_function_body(fn, retry_scope)
+                except PoetError:
+                    raise first
 
         # re-type user calls now that every return type is known
         self._retype_calls_stmt_all(self.program, top_scope)
@@ -2056,6 +2079,17 @@ class Analyzer:
         pending, self._pending_kernels = self._pending_kernels, []
         for knode in pending:
             self._recheck_kernel_site(knode, top_scope)
+        # preduce kernels: the accumulator param takes the kernel's own
+        # return type once the body has inferred it
+        for pname in self._preduce_kernel_fns:
+            pfn = self.functions.get(pname)
+            if pfn is None or len(pfn.params) != 2:
+                continue
+            if pfn.param_types[0].kind == 'Any' and pfn.return_ty is not None \
+                    and pfn.return_ty.kind not in ('Void', 'Any'):
+                pfn.param_types[0] = pfn.return_ty
+                pfn._pmap_pinned = True
+
         # a second retype pass now that every variable's type is final: Name
         # and Index nodes pick up the refined list element types
         self._retype_calls_stmt_all(self.program, top_scope)
@@ -2606,6 +2640,9 @@ class Analyzer:
             if op == '+':
                 if left.kind == 'String' and right.kind == 'String':
                     return STRING
+                if (left.kind == 'String' and right.kind == 'Any') or \
+                        (left.kind == 'Any' and right.kind == 'String'):
+                    return STRING
                 merged = numeric_promote(left, right)
                 if merged is None:
                     raise PoetError(f"operator '+' cannot be applied to {left} and {right}",
@@ -3044,9 +3081,10 @@ class Analyzer:
         if not isinstance(node.args[0], Name) or len(node.args) != 2:
             return
         fn = self.functions.get(node.args[0].name)
-        if fn is None or len(fn.params) != 1 or getattr(fn, 'is_extern', False):
+        if fn is None or len(fn.params) not in (1, 2) or \
+                getattr(fn, 'is_extern', False):
             return
-        if fn.param_types[0].kind != 'Any':
+        if fn.param_types[-1].kind != 'Any':
             return
         lt = self.type_check_expr(node.args[1], top_scope)
         elem = lt.element if lt.kind == 'List' and lt.element is not None \
@@ -3054,12 +3092,18 @@ class Analyzer:
         if elem is None or elem.kind == 'Any':
             self._thread_builtin_check(node, top_scope)
             return
-        fn.param_types[0] = elem
+        fn.param_types[-1] = elem
         fn._pmap_pinned = True
         body_scope = Scope(top_scope)
-        body_scope.declare_var(fn.params[0].name, fn.param_types[0],
-                               fn.params[0], const=fn.params[0].const)
+        for i, p in enumerate(fn.params):
+            body_scope.declare_var(p.name, fn.param_types[i], p,
+                                   const=p.const)
         self._check_function_body(fn, body_scope)
+        if len(fn.params) == 2 and fn.param_types[0].kind == 'Any' and \
+                fn.return_ty is not None and fn.return_ty.kind != 'Void':
+            # preduce accumulator param: the kernel's own return type
+            fn.param_types[0] = fn.return_ty
+            fn._pmap_pinned = True
         self._thread_builtin_check(node, top_scope)
 
     def _defer_kernel(self, node, fname, lt):
@@ -3069,9 +3113,10 @@ class Analyzer:
         re-runs it after the statements have refined the element type,
         which pins the kernel parameter."""
         fn = self.functions.get(fname)
-        if fn is None or len(fn.params) != 1 or getattr(fn, 'is_extern', False):
+        if fn is None or len(fn.params) not in (1, 2) or \
+                getattr(fn, 'is_extern', False):
             return
-        if fn.param_types[0].kind == 'Any' and lt.kind == 'List' and \
+        if fn.param_types[-1].kind == 'Any' and lt.kind == 'List' and \
                 (lt.element is None or lt.element.kind == 'Any'):
             self._pending_kernels.append(node)
             self._deferred_kernel_fns.add(fname)
@@ -3278,9 +3323,12 @@ class Analyzer:
             raise PoetError(f'preduce() expects a list (got {lt})',
                             node.line, node.col, 'semantic')
         elem = lt.element if lt.element is not None else ANY
+        self._preduce_kernel_fns.add(fname)
         self._defer_kernel(node, fname, lt)
-        # a kernel with no direct call sites keeps Any params; the list's
-        # element type pins them so the body type-checks
+        # both params pin from the list so the body type-checks (the
+        # same-type fast path). If the body turns out to be a MIXED
+        # reducer, the body check is retried with the accumulator param
+        # unpinned - its type is the kernel's return or an annotation.
         for k in (0, 1):
             if k < len(fn.param_types) and fn.param_types[k] is not None \
                     and fn.param_types[k].kind == 'Any':
@@ -5519,6 +5567,8 @@ class Codegen:
         self._struct_list_sfx = set()
         self._struct_kernels = set()
         self._pmap_mixed = {}
+        self._preduce_mixed = {}
+        self._preduce_kernel_fns = set()
         self._pfilter_fns = set()
 
     def _list_len_of(self, name, ty):
@@ -5861,6 +5911,13 @@ class Codegen:
                             self._pmap_mixed[kfn.name] = (pt, rt)
                 if e.func == 'preduce' and isinstance(e.args[0], Name):
                     self._preduce_fns.add(e.args[0].name)
+                    kfn = self.a.functions.get(e.args[0].name)
+                    if kfn is not None and kfn.pure and len(kfn.params) == 2:
+                        at = kfn.param_types[0]
+                        et = kfn.param_types[1]
+                        if at is not None and et is not None and \
+                                self._elem_c(at) != self._elem_c(et):
+                            self._preduce_mixed[kfn.name] = (at, et)
                 for a in e.args:
                     scan_expr(a)
             elif isinstance(e, Binary):
@@ -6069,9 +6126,10 @@ class Codegen:
             rt = fn.return_ty
             scan_ty(rt)
 
-        for ty in self._pmap_mixed.values():
-            for t in ty:
-                scan_ty(t)
+        for pairs in (self._pmap_mixed, self._preduce_mixed):
+            for tys in pairs.values():
+                for t in tys:
+                    scan_ty(t)
         for fn in self.a.functions.values():
             scan_fn(fn)
         for name, node in self.a.top_vars.items():
@@ -6321,28 +6379,15 @@ class Codegen:
                 self.line(f'    return {c_name(fn.name)}({arg});')
                 self.line('}')
             if fn.name in self._preduce_fns:
-                rt = fn.return_ty if fn.return_ty is not None else VOID
-                if rt.kind == 'Float':
-                    self.line(f'static double poet_reduce_fn_{c_name(fn.name)}(')
-                    self.line(f'    double a, double b) {{')
-                    self.line(f'    return {c_name(fn.name)}(a, b);')
-                    self.line('}')
-                elif rt.kind == 'String':
-                    self.line(f'static const char* poet_reduce_fn_{c_name(fn.name)}(')
-                    self.line(f'    const char* a, const char* b) {{')
-                    self.line(f'    return {c_name(fn.name)}(a, b);')
-                    self.line('}')
-                elif rt.kind == 'Struct':
-                    st = f'poet_s_{rt.element}'
-                    self.line(f'static {st} poet_reduce_fn_{c_name(fn.name)}(')
-                    self.line(f'    {st} a, {st} b) {{')
-                    self.line(f'    return {c_name(fn.name)}(a, b);')
-                    self.line('}')
-                else:
-                    self.line(f'static __int128 poet_reduce_fn_{c_name(fn.name)}(')
-                    self.line(f'    __int128 a, __int128 b) {{')
-                    self.line(f'    return {c_name(fn.name)}(a, b);')
-                    self.line('}')
+                # param 0 is the accumulator, param 1 the list element;
+                # for same-type kernels both spellings coincide
+                ac = self._elem_c(fn.param_types[0] if fn.param_types else None)
+                ec = self._elem_c(fn.param_types[1]
+                                  if len(fn.param_types) > 1 else None)
+                self.line(f'static {ac} poet_reduce_fn_{c_name(fn.name)}(')
+                self.line(f'    {ac} a, {ec} b) {{')
+                self.line(f'    return {c_name(fn.name)}(a, b);')
+                self.line('}')
             if fn.name in self._pfilter_fns:
                 # the predicate takes the list element type; the elem type
                 # was pinned from the list, so the param C type is what the
@@ -6419,6 +6464,36 @@ class Codegen:
             self.line('    }')
             self.line('    return out;')
             self.line('}')
+        # mixed accumulator/element preduce kernels: a fold with a zero
+        # seed, run on the calling thread - parallel two-phase reduction
+        # needs a combiner over accumulators, which a mixed reducer
+        # (f: acc, elem) does not provide
+        for fname, (at, et) in sorted(self._preduce_mixed.items()):
+            cn = c_name(fname)
+            ac = self._elem_c(at)
+            ec = self._elem_c(et)
+            ih = f'poet_l{self._elem_suffix(et)}'
+            if ac == 'double':
+                seed = '0.0'
+            elif ac == 'const char*':
+                seed = '""'
+            elif ac.startswith('poet_s_'):
+                seed = f'({ac}){{0}}'
+            else:
+                seed = '0'
+            self.line(f'static {ac} poet_preduce_mix_{cn}(')
+            self.line(f'        {ac} (*f)({ac}, {ec}), {ih}* src) {{')
+            self.line('    if (src->len == 0) {')
+            self.line('        fprintf(stderr, "preduce over an empty list\\n");')
+            self.line('        exit(1);')
+            self.line('    }')
+            self.line(f'    {ac} acc = {seed};')
+            self.line('    for (long long i = 0; i < src->len; ++i) {')
+            self.line('        acc = f(acc, src->data[i]);')
+            self.line('    }')
+            self.line('    return acc;')
+            self.line('}')
+
 
     def _prepare_lazy_lists(self, program):
         """Kept for compatibility; dynamic lists need no lazy sizing."""
@@ -6884,8 +6959,10 @@ class Codegen:
             r = self.expr_c(node.right)
             op = node.op
             if op == '+':
+                bt = getattr(node, '_ty', None)
                 lt = getattr(node.left, '_ty', None)
-                if lt is not None and lt.kind == 'String':
+                if (bt is not None and bt.kind == 'String') or \
+                        (lt is not None and lt.kind == 'String'):
                     return f'poet_str_concat({l}, {r})'
                 return f'({l} + {r})'
             if op == '::':
@@ -7234,6 +7311,12 @@ class Codegen:
             None, None, None, 'semantic')
 
     def _emit_preduce(self, fname, sfx, list_c):
+        # mixed accumulator/element types: per-kernel kernel, emitted with
+        # the adapters below (poet_preduce_mix_<name>); the accumulator is
+        # seeded with its type's zero (0, 0.0, \"\" or a zero struct)
+        if fname in self._preduce_mixed:
+            return (f'poet_preduce_mix_{c_name(fname)}('
+                    f'poet_reduce_fn_{c_name(fname)}, &{list_c})')
         if sfx == 'i':
             return f'poet_preduce_ii(poet_reduce_fn_{c_name(fname)}, &{list_c})'
         if sfx == 'f':

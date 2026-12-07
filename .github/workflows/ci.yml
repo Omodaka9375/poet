@@ -1,0 +1,48 @@
+name: ci
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+          - os: ubuntu-latest
+            cc: gcc
+            cflags: -pthread
+    runs-on: ${{ matrix.os }}
+    env:
+      CC: ${{ matrix.cc || 'clang' }}
+      POET_CFLAGS: ${{ matrix.cflags || '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: goldens
+        run: python tests/run_tests.py
+      - name: diagnostics
+        run: python tests/diag_cases.py
+      - name: code table
+        run: python tools/check_codes.py
+      - name: unlocks (math, no-threads, abi)
+        run: python tests/unlock_test.py
+      - name: embed host
+        run: python tests/embed_test.py
+      - name: strings
+        run: python tests/strings_test.py
+      - name: spawn arenas
+        run: python tests/spawn_arena_test.py
+      - name: assignment typing
+        run: python tests/assign_cases.py
+      - name: formatter
+        run: python tests/fmt_test.py
+      - name: lsp
+        run: python tests/lsp_test.py
+      - name: fuzz
+        run: python tools/fuzz.py

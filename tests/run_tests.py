@@ -64,6 +64,9 @@ GOLDEN = [
     # struct field types inferred from literals (string fixup path)
     ('stmaps.poet',
      '9\n5\n7\nitem 7\nitem 9\n4\n5\nr2\n30\nitem 13\nr1\nr3\n', ''),
+    # mixed preduce: struct list -> scalar/string accumulators (zero
+    # seed, run on the calling thread); struct accs annotate their param
+    ('stred.poet', '9\n-3\n12\n.1.3.5\n', ''),
     # spawn/join: a task with a deep-copied list argument runs on its own
     # thread; join returns the task's result
     ('threads2.poet', '55\n', ''),
