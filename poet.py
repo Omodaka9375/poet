@@ -7504,6 +7504,10 @@ def main():
         print(f'abi: wrote {header_path}, {c_file}, {out_obj}')
         sys.exit(0)
     cmd = [cc, c_file, '-o', out_exe] + extra
+    if os.name != 'nt':
+        # gcc does not link libm by default (sqrt/exp/pow/...); pthread
+        # lives in libc on modern glibc but -pthread keeps older ones happy
+        cmd += ['-lm', '-pthread']
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         print(f'error[cc]: {cc} failed:', file=sys.stderr)
