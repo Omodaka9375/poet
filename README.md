@@ -347,6 +347,10 @@ kernel example into a single self-contained `poet_demo.js` - wasm
 inlined, no server, no fetch - and `demo/index.html` shows the output
 in the page. Open it straight from disk or serve it from anywhere.
 
+This site also has a [playground](play.html) with four prebuilt
+programs that run right in the browser - `docs/play/*.poet` are the
+sources, `python docs/build_play.py` rebuilds the wasm.
+
 ### Constants
 
 ```text

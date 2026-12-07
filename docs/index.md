@@ -28,6 +28,7 @@ benchmark workload that runs 6-7x faster than the sequential loop.
 | [WebAssembly](wasm.md) | the browser demo, single-file wasm |
 | [The poem front-end](frontend.md) | a userland surface syntax |
 | [Examples gallery](examples.md) | every runnable example in the repo |
+| [Playground](play.html) | run compiled Poet in your browser |
 
 ## The language in one screen
 

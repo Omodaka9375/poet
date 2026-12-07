@@ -1,0 +1,44 @@
+// parallel kernels (sequential in wasm: browsers give no worker pool)
+pure half: x >
+  x / 2;
+>;
+
+pure isprime: n >
+  is: true;
+  if (n < 2) >
+    is: false;
+  > else >
+    d: 2;
+    while (d * d <= n) >
+      if (n % d == 0) >
+        is: false;
+      >;
+      d :: d + 1;
+    >;
+  >;
+  is;
+>;
+
+pure add: a, b >
+  a + b;
+>;
+
+nums: ();
+n: 1;
+while (n <= 50) >
+  push(nums, n);
+  n :: n + 1;
+>;
+
+halved: pmap(half, (2.0, 4.0, 6.0, 8.0));
+log(halved[0]);
+log(halved[1]);
+log(halved[2]);
+log(halved[3]);
+
+primes: pfilter(isprime, nums);
+log(len(primes));
+log(primes[len(primes) - 1]);
+
+hot: preduce(add, nums);
+log(hot);

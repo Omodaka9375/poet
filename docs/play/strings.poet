@@ -1,0 +1,17 @@
+// strings: interpolation, slicing, search
+name: "Ada Lovelace";
+log("Hello, {name}!");
+
+first: slice(name, 0, 3);
+last: slice(name, 4, len(name));
+log("first: {first}, last: {last}");
+
+eq: name == "Ada Lovelace";
+log("match: {eq}");
+pos: find(name, "Love");
+log("find 'Love': {pos}");
+
+shout: s >
+  s + "!!!";
+>;
+log(shout("{first} wrote the first algorithm"));

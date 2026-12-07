@@ -1,0 +1,30 @@
+// mixed kernels: a scalar list mapped INTO structs, and back out
+point: struct { x, y };
+
+pure mk: x >
+  q: point { x, x * x };
+  q;
+>;
+
+pure yOf: p >
+  p.y;
+>;
+
+pure label: p >
+  "({p.x}, {p.y})";
+>;
+
+pts: pmap(mk, (3, 5, 9));
+log(pts[0].y);
+log(pts[1].y);
+log(pts[2].y);
+
+ys: pmap(yOf, pts);
+log(ys[0]);
+log(ys[1]);
+log(ys[2]);
+
+tags: pmap(label, pts);
+log(tags[0]);
+log(tags[1]);
+log(tags[2]);

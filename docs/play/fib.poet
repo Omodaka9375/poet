@@ -1,0 +1,24 @@
+// big integers: fib and factorial in native 128-bit
+fib: n >
+  a: 0;
+  b: 1;
+  for: i in range(0, n) >
+    t: a;
+    a: b;
+    b: t + b;
+  >;
+  a;
+>;
+
+fact: n >
+  r: 1;
+  for: i in range(2, n + 1) >
+    r :: r * i;
+  >;
+  r;
+>;
+
+log("fib(20)  = {fib(20)}");
+log("fib(90)  = {fib(90)}");
+log("20!      = {fact(20)}");
+log("25!      = {fact(25)}");

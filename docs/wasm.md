@@ -14,6 +14,9 @@ emcc app.c -DPOET_NO_THREADS -o app.js -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1
 node app.js
 ```
 
+**Try it now:** the [playground](play.html) runs four prebuilt programs
+in this page.
+
 `--no-threads` is required: browsers give wasm no threads, so kernels
 run sequentially. The generated C contains zero thread API under that
 flag, so it links clean.
