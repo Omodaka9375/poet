@@ -1,0 +1,55 @@
+point: struct { x, y };
+rec: struct { name, score };
+
+// mixed kernel pairs: scalar -> struct, struct -> scalar,
+// scalar -> string, struct field -> string (string fixup included)
+pure mk: x >
+  q: point { x, x * 3 };
+  q;
+>;
+
+m: pmap(mk, (2, 3));
+log(m[1].y);
+
+pure getx: p >
+  p.x;
+>;
+
+xs: pmap(getx, (point { 5, 6 }, point { 7, 8 }));
+log(xs[0]);
+log(xs[1]);
+
+pure label: n >
+  "item " + str(n);
+>;
+
+ls: pmap(label, (7, 8, 9));
+log(ls[0]);
+log(ls[2]);
+
+pure half: x >
+  floor(x / 2.0);
+>;
+
+ns: pmap(half, (5.0, 9.0, 11.0));
+log(ns[1]);
+log(ns[2]);
+
+pure mkr: n >
+  s: "r" + str(n);
+  r: rec { s, n * 10 };
+  r;
+>;
+
+rs: pmap(mkr, (1, 2, 3));
+log(rs[1].name);
+log(rs[2].score);
+log(pmap(label, (12, 13))[1]);
+
+pure nameOf: p >
+  p.name;
+>;
+
+names: pmap(nameOf, rs);
+log(names[0]);
+log(names[2]);

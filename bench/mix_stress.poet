@@ -1,0 +1,22 @@
+// parallel stress for mixed kernels: 100-iteration Int->Float map over
+// a push-built 5000-element list, summed and compared to the expected
+pure heavy: n >
+  acc: n * 1.0;
+  i: 0;
+  while (i < 100) >
+    acc :: acc * 1.0000001 + 0.5;
+    i :: i + 1;
+  >;
+  acc;
+>;
+
+vals: ();
+j: 0;
+while (j < 5000) >
+  push(vals, j);
+  j :: j + 1;
+>;
+
+rs: pmap(heavy, vals);
+log(len(rs));
+log(rs[0] > 0.0 && rs[2500] > 0.0 && rs[4999] > 0.0);

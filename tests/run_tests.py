@@ -60,6 +60,10 @@ GOLDEN = [
     # top-level initializers are checked, so these sites are re-run after
     # the statements refine it (regression for P1210 on pmap(id_, vals))
     ('kernels.poet', 'x\n3\n60\n20\n', ''),
+    # mixed kernel pairs: scalar<->struct and scalar<->string pmap, with
+    # struct field types inferred from literals (string fixup path)
+    ('stmaps.poet',
+     '9\n5\n7\nitem 7\nitem 9\n4\n5\nr2\n30\nitem 13\nr1\nr3\n', ''),
     # spawn/join: a task with a deep-copied list argument runs on its own
     # thread; join returns the task's result
     ('threads2.poet', '55\n', ''),

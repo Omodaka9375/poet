@@ -1397,6 +1397,7 @@ class Analyzer:
         self.loop_depth = 0
         self._pending_member_inits = []
         self._pending_kernels = []
+        self._deferred_kernel_fns = set()
 
     # -- imports --
     def resolve_imports(self, program, visited, import_stack):
@@ -1581,7 +1582,7 @@ class Analyzer:
         # push refinements) are final, so the kernel parameter pins.
         pending, self._pending_kernels = self._pending_kernels, []
         for knode in pending:
-            self._thread_builtin_check(knode, top_scope)
+            self._recheck_kernel_site(knode, top_scope)
 
         # functions: collect call sites, infer param types, check bodies
         self._infer_and_check_functions(top_scope)
@@ -2024,6 +2025,9 @@ class Analyzer:
         for fn in self.functions.values():
             if getattr(fn, 'is_extern', False):
                 continue
+            if fn.name in self._deferred_kernel_fns and \
+                    len(fn.params) == 1 and fn.param_types[0].kind == 'Any':
+                continue  # pinned + body-checked by _recheck_kernel_site
             body_scope = Scope(top_scope)
             for i, p in enumerate(fn.params):
                 body_scope.declare_var(p.name, fn.param_types[i], p, const=p.const)
@@ -2045,6 +2049,13 @@ class Analyzer:
                     info = top_scope.lookup_var(node.name)
                     if info is not None:
                         info.ty = node._ty
+        # second chance for kernel sites: a list element that only became
+        # final after the bodies were checked (another kernel's result) pins
+        # the kernel parameter now, and the kernel body is re-checked so its
+        # return type reflects the pinned parameter
+        pending, self._pending_kernels = self._pending_kernels, []
+        for knode in pending:
+            self._recheck_kernel_site(knode, top_scope)
         # a second retype pass now that every variable's type is final: Name
         # and Index nodes pick up the refined list element types
         self._retype_calls_stmt_all(self.program, top_scope)
@@ -2359,17 +2370,25 @@ class Analyzer:
     def struct_field_ty(self, decl, field, obj_node):
         """Field type: positional inference from the initializing StructInit,
         else Any. Mutates nothing."""
+        if field not in decl.fields:
+            return ANY
+        idx = decl.fields.index(field)
+        fts = getattr(decl, '_field_types', None)
         init = None
         if isinstance(obj_node, Name):
             init = self._find_struct_init(obj_node.name)
         elif isinstance(obj_node, StructInit):
             init = obj_node
         if init is None:
+            if fts is not None and idx in fts:
+                return fts[idx]
             return ANY
-        idx = decl.fields.index(field)
         if idx < len(init.values):
             vt = getattr(init.values[idx], '_ty', None)
-            return vt if vt is not None else ANY
+            if vt is not None and vt.kind != 'Any':
+                return vt
+        if fts is not None and idx in fts:
+            return fts[idx]
         return ANY
 
     def _remember_field_write(self, sname, member, ty):
@@ -2706,8 +2725,19 @@ class Analyzer:
             if len(node.values) != len(decl.fields):
                 raise PoetError(f"struct '{decl.name}' expects {len(decl.fields)} value(s), "
                                 f'got {len(node.values)}', node.line, node.col, 'semantic')
+            fts = getattr(decl, '_field_types', None)
+            if fts is None:
+                fts = {}
+                decl._field_types = fts
             for i, v in enumerate(node.values):
-                self.type_check_expr(v, scope)
+                vt = self.type_check_expr(v, scope)
+                cur = fts.get(i)
+                if cur is None:
+                    fts[i] = vt
+                else:
+                    merged = join_types(cur, vt)
+                    if merged is not None:
+                        fts[i] = merged
             return Ty('Struct', decl.name)
         if isinstance(node, Ternary):
             c = self.type_check_expr(node.cond, scope)
@@ -3008,6 +3038,30 @@ class Analyzer:
                 walk(st)
         return names
 
+    def _recheck_kernel_site(self, node, top_scope):
+        """Re-run a deferred kernel site once element types are final: pin
+        the kernel parameter and re-derive the kernel's return type."""
+        if not isinstance(node.args[0], Name) or len(node.args) != 2:
+            return
+        fn = self.functions.get(node.args[0].name)
+        if fn is None or len(fn.params) != 1 or getattr(fn, 'is_extern', False):
+            return
+        if fn.param_types[0].kind != 'Any':
+            return
+        lt = self.type_check_expr(node.args[1], top_scope)
+        elem = lt.element if lt.kind == 'List' and lt.element is not None \
+            else None
+        if elem is None or elem.kind == 'Any':
+            self._thread_builtin_check(node, top_scope)
+            return
+        fn.param_types[0] = elem
+        fn._pmap_pinned = True
+        body_scope = Scope(top_scope)
+        body_scope.declare_var(fn.params[0].name, fn.param_types[0],
+                               fn.params[0], const=fn.params[0].const)
+        self._check_function_body(fn, body_scope)
+        self._thread_builtin_check(node, top_scope)
+
     def _defer_kernel(self, node, fname, lt):
         """pmap/pfilter/preduce over a push-refined list: top-level
         initializers are type-checked before the statements run, so the
@@ -3020,6 +3074,7 @@ class Analyzer:
         if fn.param_types[0].kind == 'Any' and lt.kind == 'List' and \
                 (lt.element is None or lt.element.kind == 'Any'):
             self._pending_kernels.append(node)
+            self._deferred_kernel_fns.add(fname)
 
     def _refine_list_elem(self, arg, elem, scope):
         """Refine a bare element (Any) list variable on first push/insert."""
@@ -3142,11 +3197,6 @@ class Analyzer:
             elem = lt.element if lt.element is not None else ANY
             self._defer_kernel(node, fname, lt)
             if lt.kind == 'List':
-                merged = join_types(elem, fn.return_ty if fn.return_ty else ANY)
-                if merged is None:
-                    raise PoetError(
-                        f"cannot map '{fname}' over a list of {elem}",
-                        node.line, node.col, 'semantic')
                 # a kernel with no direct call sites keeps Any params; the
                 # list's element type pins them so the body type-checks
                 if fn.param_types and fn.param_types[0] is not None \
@@ -4014,6 +4064,61 @@ static void* poet_xmalloc(size_t n) {
 static char* poet_str_concat(const char* a, const char* b) {
     return poet_pool_write(a, b);
 }
+
+/* portable 128-bit <-> double conversions (no libgcc dependency) */
+static inline double poet_i2f(__int128 v) {
+    unsigned __int128 u = v < 0 ? (unsigned __int128)(-v) : (unsigned __int128)v;
+    double d = (double)(unsigned long long)(u >> 64) * 18446744073709551616.0 +
+               (double)(unsigned long long)u;
+    return v < 0 ? -d : d;
+}
+
+static inline __int128 poet_f2i(double d) {
+    if (!(d == d)) {
+        return (__int128)0;
+    }
+    if (d < 0) {
+        return -poet_f2i(-d);
+    }
+    if (d >= 18446744073709551616.0 * 18446744073709551616.0) {
+        return (__int128)0 - 1;
+    }
+    unsigned long long h = (unsigned long long)(d / 18446744073709551616.0);
+    unsigned long long l =
+        (unsigned long long)(d - (double)h * 18446744073709551616.0);
+    return ((__int128)h << 64) | (__int128)l;
+}
+
+/* libgcc-compat shims: clang emits __floattidf/__fixdfti calls for
+ * implicit 128-bit <-> double conversions; MSVC/UCRT ships neither.
+ * On gcc/linux the libgcc member is only pulled when still undefined,
+ * so a local definition never conflicts. */
+double __floattidf(__int128 v) {
+    return poet_i2f(v);
+}
+
+__int128 __fixdfti(double d) {
+    return poet_f2i(d);
+}
+
+double __floatuntidf(unsigned __int128 v) {
+    return (double)(unsigned long long)(v >> 64) * 18446744073709551616.0 +
+           (double)(unsigned long long)v;
+}
+
+unsigned __int128 __fixunsdfti(double d) {
+    if (!(d == d) || d <= 0.0) {
+        return (unsigned __int128)0;
+    }
+    if (d >= 18446744073709551616.0 * 18446744073709551616.0) {
+        return (unsigned __int128)0 - 1;
+    }
+    unsigned long long h = (unsigned long long)(d / 18446744073709551616.0);
+    unsigned long long l =
+        (unsigned long long)(d - (double)h * 18446744073709551616.0);
+    return ((unsigned __int128)h << 64) | (unsigned __int128)l;
+}
+
 
 static int poet_u128_shr1(unsigned __int128* v) {
     int lo = (int)(*v & 1);
@@ -5413,6 +5518,7 @@ class Codegen:
         self._spawn_defs = []
         self._struct_list_sfx = set()
         self._struct_kernels = set()
+        self._pmap_mixed = {}
         self._pfilter_fns = set()
 
     def _list_len_of(self, name, ty):
@@ -5507,6 +5613,16 @@ class Codegen:
                 any(p.name == name for p in self.current_function.params):
             return False  # parameter: fixed-size (pointer, len) view
         return True  # function-local -> dynamic
+
+    def _elem_c(self, ty):
+        """C spelling of a kernel value type (param or return)."""
+        if ty is not None and ty.kind == 'Float':
+            return 'double'
+        if ty is not None and ty.kind == 'String':
+            return 'const char*'
+        if ty is not None and ty.kind == 'Struct':
+            return f'poet_s_{ty.element}'
+        return '__int128'
 
     def _list_c_type(self, ty):
         suffix = self._elem_suffix(ty.element)
@@ -5736,6 +5852,13 @@ class Codegen:
                     self._pfilter_fns.add(e.args[0].name)
                 if e.func == 'pmap' and isinstance(e.args[0], Name):
                     self._pmap_fns.add(e.args[0].name)
+                    kfn = self.a.functions.get(e.args[0].name)
+                    if kfn is not None and kfn.pure and len(kfn.params) == 1:
+                        pt = kfn.param_types[0]
+                        rt = kfn.return_ty
+                        if pt is not None and rt is not None and \
+                                self._elem_c(pt) != self._elem_c(rt):
+                            self._pmap_mixed[kfn.name] = (pt, rt)
                 if e.func == 'preduce' and isinstance(e.args[0], Name):
                     self._preduce_fns.add(e.args[0].name)
                 for a in e.args:
@@ -5946,6 +6069,9 @@ class Codegen:
             rt = fn.return_ty
             scan_ty(rt)
 
+        for ty in self._pmap_mixed.values():
+            for t in ty:
+                scan_ty(t)
         for fn in self.a.functions.values():
             scan_fn(fn)
         for name, node in self.a.top_vars.items():
@@ -6177,28 +6303,23 @@ class Codegen:
             if not fn.pure:
                 continue
             if fn.name in self._pmap_fns:
-                rt = fn.return_ty if fn.return_ty is not None else VOID
-                if rt.kind == 'Float':
-                    self.line(f'static double poet_map_fn_{c_name(fn.name)}(')
-                    self.line(f'    double v) {{')
-                    self.line(f'    return {c_name(fn.name)}(v);')
-                    self.line('}')
-                elif rt.kind == 'String':
-                    self.line(f'static const char* poet_map_fn_{c_name(fn.name)}(')
-                    self.line(f'    const char* v) {{')
-                    self.line(f'    return {c_name(fn.name)}(v);')
-                    self.line('}')
-                elif rt.kind == 'Struct':
-                    st = f'poet_s_{rt.element}'
-                    self.line(f'static {st} poet_map_fn_{c_name(fn.name)}(')
-                    self.line(f'    {st} v) {{')
-                    self.line(f'    return {c_name(fn.name)}(v);')
-                    self.line('}')
+                # param C type follows the kernel's parameter (the elem type
+                # the list pins), return C type follows the kernel's return
+                pt = fn.param_types[0] if fn.param_types else None
+                pc = self._elem_c(pt)
+                rc = self._elem_c(fn.return_ty)
+                rtk = fn.return_ty.kind if fn.return_ty is not None else 'Int'
+                ptk = pt.kind if pt is not None else 'Int'
+                if rc == 'double' and ptk in ('Int', 'Bool'):
+                    arg = 'poet_i2f(v)'
+                elif ptk == 'Float' and rtk in ('Int', 'Bool'):
+                    arg = 'poet_f2i(v)'
                 else:
-                    self.line(f'static __int128 poet_map_fn_{c_name(fn.name)}(')
-                    self.line(f'    __int128 v) {{')
-                    self.line(f'    return {c_name(fn.name)}(v);')
-                    self.line('}')
+                    arg = 'v'
+                self.line(f'static {rc} poet_map_fn_{c_name(fn.name)}(')
+                self.line(f'    {pc} v) {{')
+                self.line(f'    return {c_name(fn.name)}({arg});')
+                self.line('}')
             if fn.name in self._preduce_fns:
                 rt = fn.return_ty if fn.return_ty is not None else VOID
                 if rt.kind == 'Float':
@@ -6239,6 +6360,65 @@ class Codegen:
                 self.line(f'    {pc} v) {{')
                 self.line(f'    return {c_name(fn.name)}(v);')
                 self.line('}')
+        # mixed element/return pmap kernels: same slice shape as the
+        # struct kernels, but the in/out element types differ per pair
+        for fname, (pt, rt) in sorted(self._pmap_mixed.items()):
+            cn = c_name(fname)
+            ic, oc = self._elem_c(pt), self._elem_c(rt)
+            ih, oh = f'poet_l{self._elem_suffix(pt)}', f'poet_l{self._elem_suffix(rt)}'
+            self.line(f'typedef struct {{ const {ic}* data; {oc}* out; '
+                      f'long long start; long long len; {oc} (*f)({ic}); }} '
+                      f'poet_pmap_mix_{cn}_slice;')
+            self.line(f'static void poet_pmap_mix_{cn}_slice_run(void* p) {{')
+            self.line(f'    poet_pmap_mix_{cn}_slice* s = '
+                      f'(poet_pmap_mix_{cn}_slice*)p;')
+            self.line('    for (long long i = 0; i < s->len; ++i) {')
+            if rt.kind == 'String':
+                self.line('        s->out[s->start + i] = poet_gcopy_str(')
+                self.line('            s->f(s->data[s->start + i]));')
+            else:
+                self.line('        s->out[s->start + i] = '
+                          's->f(s->data[s->start + i]);')
+                if rt.kind == 'Struct' and self._struct_has_strings(rt.element):
+                    self.line(f'        poet_fixup_st_{rt.element}(')
+                    self.line('            &s->out[s->start + i]);')
+            self.line('    }')
+            self.line('}')
+            self.line(f'static {oh} poet_pmap_mix_{cn}(')
+            self.line(f'        void (*unused)(void*), {ih}* src, {oc} (*f)({ic})) {{')
+            self.line('    (void)unused;')
+            self.line(f'    {oh} out;')
+            self.line('    out.len = src->len;')
+            self.line('    out.cap = src->len > 0 ? src->len : 4;')
+            self.line(f'    out.data = ({oc}*)poet_xmalloc(')
+            self.line(f'        (size_t)out.cap * sizeof({oc}));')
+            self.line('    if (src->len == 0) {')
+            self.line('        return out;')
+            self.line('    }')
+            self.line('    int g = src->len >= POET_BATCH_SLICES ? POET_BATCH_SLICES')
+            self.line('                                       : (int)((src->len + 1) / 2);')
+            self.line('    if (g < 1) g = 1;')
+            self.line('    long long chunk = (src->len + g - 1) / g;')
+            self.line(f'    poet_pmap_mix_{cn}_slice slices[POET_BATCH_SLICES];')
+            self.line('    void* args[POET_BATCH_SLICES];')
+            self.line('    for (int k = 0; k < g; ++k) {')
+            self.line('        long long start = (long long)k * chunk;')
+            self.line('        long long len = src->len - start;')
+            self.line('        if (len > chunk) len = chunk;')
+            self.line(f'        slices[k].data = (const {ic}*)src->data;')
+            self.line(f'        slices[k].out = ({oc}*)out.data;')
+            self.line('        slices[k].start = start;')
+            self.line('        slices[k].len = len;')
+            self.line('        slices[k].f = f;')
+            self.line('        args[k] = &slices[k];')
+            self.line('    }')
+            self.line('    if (g > 1) {')
+            self.line(f'        poet_pool_run_all(g, poet_pmap_mix_{cn}_slice_run, args);')
+            self.line('    } else {')
+            self.line(f'        poet_pmap_mix_{cn}_slice_run(&slices[0]);')
+            self.line('    }')
+            self.line('    return out;')
+            self.line('}')
 
     def _prepare_lazy_lists(self, program):
         """Kept for compatibility; dynamic lists need no lazy sizing."""
@@ -7025,6 +7205,12 @@ class Codegen:
                 f'sizeof({sname}))), &{ret_cell})')
 
     def _emit_pmap(self, fname, sfx, rsfx, list_c):
+        # mixed element/return types: per-kernel kernel, emitted with the
+        # adapters below (poet_pmap_mix_<name>)
+        if fname in self._pmap_mixed:
+            return (f'poet_pmap_mix_{c_name(fname)}((void(*)(void*))0, '
+                    f'&{list_c}, poet_map_fn_{c_name(fname)})')
+
         # pmap(f, list): Int, Float and String kernels exist; other pairs
         # (Bool lists, struct lists) are rejected with a clear error.
         if sfx == 'i' and rsfx == 'i':
@@ -7093,6 +7279,10 @@ class Codegen:
         elif suffix == 's':
             self.out.append(f'    static const char* const __litdata{n}[] = {{ {elems} }};')
             self.out.append(f'    {tmp}.data = (const char**)__litdata{n};')
+        elif suffix.startswith('st_'):
+            et = f'poet_s_{suffix[3:]}'
+            self.out.append(f'    static const {et} __litdata{n}[] = {{ {elems} }};')
+            self.out.append(f'    {tmp}.data = ({et}*)__litdata{n};')
         else:
             self.out.append(f'    static const __int128 __litdata{n}[] = {{ {elems} }};')
             self.out.append(f'    {tmp}.data = (__int128*)__litdata{n};')

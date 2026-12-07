@@ -255,6 +255,23 @@ Kernels run on a persistent worker pool (no per-call thread creation);
 small lists run inline. The benchmark suite measures both a trivial and a
 heavy kernel: the heavy kernel reaches 4.7x over the sequential loop.
 
+Kernel element and result types may differ: an `Int` list can map to
+`Float` results, a struct list to a scalar field, and a scalar list to
+struct results. Struct field types are inferred from the literals that
+initialize them, and string results are arena-copied for you.
+
+```text
+point: struct { x, y };
+
+pure mk: x >
+  q: point { x, x * 3 };
+  q;
+>;
+
+m: pmap(mk, (2, 3));
+log(m[1].y);         9
+```
+
 ### Math builtins
 
 `sqrt exp ln pow abs floor ceil round min max` are pure and usable inside

@@ -303,8 +303,6 @@ RULES = [
      'declare the function pure: pure f: x > ... >;'),
     (r'pmap\(\) expects a list', 'P1208',
      'the second pmap argument must be a list'),
-    (r"cannot map '.*' over a list of", 'P1209',
-     'the function result must fit the list element type'),
     (r'pmap\(\) over a list of suffix', 'P1210',
      'only Int lists of Int functions are supported for pmap right now'),
     (r'pmap\(\) expects exactly 2 arguments', 'P1211',

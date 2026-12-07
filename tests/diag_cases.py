@@ -167,7 +167,9 @@ CASES = [
     ('P1206', 'pmap(1, (1, 2));\n', {}),
     ('P1207', 'f: x >\n  log(x);\n>;\ny: pmap(f, (1, 2));\n', {}),
     ('P1208', 'pure f: x >\n  x;\n>;\ny: pmap(f, 5);\n', {}),
-    ('P1210', 'pure f: x >\n  x * 0.5;\n>;\ny: pmap(f, (1, 2));\n', {}),
+    # P1210 (kernel list suffix/return mismatch) is statically covered:
+    # mixed scalar<->struct pmap pairs are supported now, so the codegen
+    # raise only fires for handle-list kernels with no runnable case.
     ('P1212', 'preduce(1, (1, 2));\n', {}),
     ('P1216', 'pure f: x >\n  x;\n>;\ny: pfilter(1, (1, 2));\n', {}),
     ('P1217', 'f: x >\n  log(x);\n>;\ny: pfilter(f, (1, 2));\n', {}),
