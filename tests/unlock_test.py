@@ -129,7 +129,12 @@ int main(void) {
 }
 ''')
 host_exe = os.path.join(TMP, 'host.exe')
-p = subprocess.run([CC, host, base + '.o', '-o', host_exe],
+host_cmd = [CC, host, base + '.o', '-o', host_exe]
+if os.name != 'nt':
+    # gcc does not link libm by default; the abi module calls the
+    # math builtins
+    host_cmd += ['-lm', '-pthread']
+p = subprocess.run(host_cmd,
                    capture_output=True, text=True, cwd=TMP)
 check('host links', p.returncode == 0, p.stderr[:400])
 if p.returncode == 0:
