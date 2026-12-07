@@ -339,6 +339,12 @@ node app.js
 calls in wasm (skipped when `build/emsdk` is not installed). `Int` maps
 to wasm's native `i128`; no 64-bit fallback is needed.
 
+A ready-made browser demo lives in [`demo/`](demo/): `python
+demo/build.py` (needs emsdk at `build/emsdk`) compiles the parallel
+kernel example into a single self-contained `poet_demo.js` - wasm
+inlined, no server, no fetch - and `demo/index.html` shows the output
+in the page. Open it straight from disk or serve it from anywhere.
+
 ### Constants
 
 ```text

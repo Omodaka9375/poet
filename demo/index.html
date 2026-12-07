@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Poet in the browser</title>
+<style>
+  body {
+    font-family: ui-monospace, Consolas, monospace;
+    max-width: 720px;
+    margin: 3rem auto;
+    padding: 0 1rem;
+    background: #14171a;
+    color: #d6dadd;
+  }
+  h1 { font-size: 1.3rem; }
+  h1 a { color: #7ec8a0; text-decoration: none; }
+  button {
+    font: inherit;
+    background: #233b31;
+    border: 1px solid #35594a;
+    color: #9fd8b6;
+    padding: 0.5rem 1.2rem;
+    cursor: pointer;
+  }
+  button:hover { background: #2d4d40; }
+  pre {
+    background: #0d0f11;
+    border: 1px solid #2a2e33;
+    padding: 1rem;
+    min-height: 3rem;
+    white-space: pre-wrap;
+  }
+  .src { color: #8b949e; font-size: 0.85rem; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+  <h1>Poet in the browser</h1>
+  <p>The parallel-kernel example, compiled to C by Poet and to WebAssembly
+     by emscripten. No server, no fetch - the wasm is inlined in the JS.</p>
+  <pre class="src">pure half_: x >
+  x / 2;
+>;
+...
+loud: pmap(id_, words);
+log(loud[2]);</pre>
+  <p><button id="run">Run again</button></p>
+  <pre id="out">running...</pre>
+
+  <script src="poet_demo.js"></script>
+  <script>
+    const out = document.getElementById('out');
+    function show(t) { out.textContent += t + '\n'; }
+    createPoetDemo({ print: show, printErr: show });
+    document.getElementById('run').onclick = () => {
+      out.textContent = 'running...\n';
+      createPoetDemo({ print: show, printErr: show });
+    };
+  </script>
+</body>
+</html>
